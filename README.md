@@ -32,7 +32,8 @@ Written in Rust.
   pushes each one through `/events` (server-sent events) the moment it shows it on screen, and the page draws it with the
   pop-up window's own code, in the same corner and at the same size relative to the screen. `?sound=1` plays the sound
   in OBS too (off by default: desktop audio already records it). `/events` also tells the site's widgets when the rank
-  data changed, so the banner no longer waits for its 3 s check.
+  data changed, so the banner no longer waits for its 3 s check. The page connects with its size (`/events?w=&h=`), so
+  the Overlay page checks the OBS setup live (1.0.9): not connected, wrong size (OBS starts at 800 x 600), or right.
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.

@@ -9,6 +9,7 @@
 //!   bridge: the app pushes every pop-up through `/events` (server-sent events) the moment it shows it on screen,
 //!   so Game Capture streams see exactly what the player sees, at the same time, in the same corner and size.
 //! - `/events`: that push channel. Also sends "state" when the rank data changes, so the site's widgets update at once.
+//!   The pop-up page connects with its size (`/events?w=1920&h=1080`), so the Overlay page can check the OBS setup.
 //!
 //! Only GET, only those paths, small requests, only for Host 127.0.0.1 / localhost (no DNS rebinding); everything
 //! else is 404.
@@ -37,11 +38,14 @@ struct Hub {
     events: VecDeque<(u64, String)>,
     clients: usize,
     last_state: String,
+    /// The pop-up sources in OBS and their size (width, height), so the Overlay page can check the setup.
+    sources: Vec<(u64, u32, u32)>,
+    next_id: u64,
 }
 
 fn hub() -> &'static (Mutex<Hub>, Condvar) {
     static HUB: OnceLock<(Mutex<Hub>, Condvar)> = OnceLock::new();
-    HUB.get_or_init(|| (Mutex::new(Hub { seq: 0, events: VecDeque::new(), clients: 0, last_state: String::new() }), Condvar::new()))
+    HUB.get_or_init(|| (Mutex::new(Hub { seq: 0, events: VecDeque::new(), clients: 0, last_state: String::new(), sources: vec![], next_id: 0 }), Condvar::new()))
 }
 
 /// Sends one event to every listening OBS source right now. Nothing is kept when nobody listens, and nothing old
@@ -77,6 +81,26 @@ pub fn state_changed(v: &Value) {
         h.last_state = key;
     }
     mirror("state", &serde_json::json!({}));
+}
+
+/// Size of every connected pop-up source in OBS (the /popups page reports its size when it connects).
+pub fn obs_sources() -> Vec<(u32, u32)> {
+    hub().0.lock().unwrap().sources.iter().map(|&(_, w, h)| (w, h)).collect()
+}
+
+/// `w=800&h=600` from a query string (only sane numbers).
+fn size_param(query: &str) -> Option<(u32, u32)> {
+    let mut w = None;
+    let mut h = None;
+    for kv in query.split('&') {
+        match kv.split_once('=') {
+            Some(("w", v)) => w = v.parse::<u32>().ok(),
+            Some(("h", v)) => h = v.parse::<u32>().ok(),
+            _ => {}
+        }
+    }
+    let (w, h) = (w?, h?);
+    (w > 0 && h > 0 && w <= 16_384 && h <= 16_384).then_some((w, h))
 }
 
 /// The pop-up page for OBS: the overlay window's own page with a bridge that receives the pop-ups.
@@ -164,7 +188,8 @@ fn handle(c: TcpStream, state: StreamShared, cache: Cache, settings: Arc<Mutex<S
     let path = target.split('?').next().unwrap_or("/");
     if path == "/events" {
         drop(r);
-        events(c, settings);
+        let size = target.split_once('?').and_then(|(_, q)| size_param(q));
+        events(c, settings, size);
         return;
     }
     if path == "/popups" || path == "/popups/" {
@@ -221,18 +246,35 @@ fn handle(c: TcpStream, state: StreamShared, cache: Cache, settings: Arc<Mutex<S
 }
 
 /// Counts a listening source for as long as it is connected.
-struct Client;
+struct Client(u64);
 impl Drop for Client {
     fn drop(&mut self) {
-        hub().0.lock().unwrap().clients -= 1;
+        let mut h = hub().0.lock().unwrap();
+        h.clients -= 1;
+        h.sources.retain(|s| s.0 != self.0);
     }
 }
 
-/// Server-sent events: keeps the connection open and writes each new event the moment it happens. A comment line
-/// every 15 s notices closed sources (OBS hides or reloads them), which ends the thread.
-fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>) {
+/// The source went away (OBS closed, reloaded or resized it): the other side ended the connection.
+fn closed(c: &TcpStream) -> bool {
+    let mut b = [0u8; 1];
+    if c.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let r = c.peek(&mut b);
+    let _ = c.set_nonblocking(false);
+    match r {
+        Ok(0) => true,
+        Ok(_) => false, // it sent something (it never does): still there
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Server-sent events: keeps the connection open and writes each new event the moment it happens. Every 3 s it checks
+/// whether the source went away (and writes a comment line), which ends the thread.
+fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u32)>) {
     let (m, cv) = hub();
-    let mut seen = {
+    let (mut seen, id) = {
         let mut h = m.lock().unwrap();
         if h.clients >= MAX_CLIENTS {
             drop(h);
@@ -240,9 +282,14 @@ fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>) {
             return;
         }
         h.clients += 1;
-        h.seq
+        h.next_id += 1;
+        let id = h.next_id;
+        if let Some((w, hh)) = size {
+            h.sources.push((id, w, hh));
+        }
+        (h.seq, id)
     };
-    let _guard = Client;
+    let _guard = Client(id);
     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = c.set_nodelay(true);
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\nretry: 1500\n\n";
@@ -252,12 +299,12 @@ fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>) {
     loop {
         let out: String = {
             let h = m.lock().unwrap();
-            let (h, _) = cv.wait_timeout_while(h, Duration::from_secs(15), |h| h.seq == seen).unwrap();
+            let (h, _) = cv.wait_timeout_while(h, Duration::from_secs(3), |h| h.seq == seen).unwrap();
             let new: String = h.events.iter().filter(|(id, _)| *id > seen).map(|(_, e)| e.as_str()).collect();
             seen = h.seq;
             new
         };
-        if !settings.lock().unwrap().stream {
+        if !settings.lock().unwrap().stream || closed(&c) {
             return;
         }
         let msg = if out.is_empty() { ": still here\n\n" } else { out.as_str() };
@@ -301,5 +348,20 @@ fn fetch_site(path: &str, cache: &Cache) -> Option<(String, Vec<u8>)> {
             let i = file.iter().position(|&b| b == b'\n')?;
             Some((String::from_utf8_lossy(&file[..i]).to_string(), file[i + 1..].to_vec()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_param;
+
+    #[test]
+    fn obs_size_from_the_query() {
+        assert_eq!(size_param("w=2560&h=1440"), Some((2560, 1440)));
+        assert_eq!(size_param("h=600&w=800&x=1"), Some((800, 600)));
+        assert_eq!(size_param("w=0&h=600"), None);
+        assert_eq!(size_param("w=abc&h=600"), None);
+        assert_eq!(size_param("w=99999&h=600"), None);
+        assert_eq!(size_param(""), None);
     }
 }

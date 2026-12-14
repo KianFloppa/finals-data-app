@@ -39,7 +39,8 @@
   function read(f) { return function (e) { var d = null; try { d = JSON.parse(e.data); } catch (x) { return; } f(d); }; }
 
   function connect() {
-    es = new EventSource("/events");
+    // the size goes along so the app's Overlay page can tell whether this source is set up right
+    es = new EventSource("/events?w=" + innerWidth + "&h=" + innerHeight);
     es.addEventListener("toast", read(onToast));
     es.addEventListener("panel", read(onPanel));
     // the browser retries on its own after a dropped connection; when the app answered with an error (closed, or
@@ -56,5 +57,17 @@
     demo(); setInterval(demo, 7000);
   } else {
     connect();
+    // OBS resizes the source without reloading it: reconnect with the new size (no pop-ups are lost while the app
+    // waits, since it only sends what happens after a connection)
+    var rt = 0, last = innerWidth + "x" + innerHeight;
+    addEventListener("resize", function () {
+      clearTimeout(rt);
+      rt = setTimeout(function () {
+        if (innerWidth + "x" + innerHeight === last) return;
+        last = innerWidth + "x" + innerHeight;
+        if (es) { es.close(); es = null; }
+        connect();
+      }, 400);
+    });
   }
 })();

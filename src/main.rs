@@ -226,6 +226,9 @@ impl App {
             "scanNote": self.scan_note,
             "tray": self.tray.is_some(),
             "streamPort": stream::PORT,
+            "obs": stream::obs_sources(),
+            "screen": self.main.as_ref().and_then(|m| m.window.primary_monitor().or_else(|| m.window.current_monitor()))
+                .map(|m| json!({"w": m.size().width, "h": m.size().height})),
             "customUp": settings::custom_sound("up").is_some(),
             "customDown": settings::custom_sound("down").is_some(),
         })
