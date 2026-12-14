@@ -1,4 +1,5 @@
-//! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held,
+//! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held on the match
+//! scoreboard (1.0.11: only when the picture shows a real scoreboard, never in the menus),
 //! it takes ONE picture of the middle of the screen (at most every 10 seconds), reads the text in it
 //! (Windows' own text recognition; tesseract on Linux) and looks the names up in the ranked board the
 //! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
@@ -12,14 +13,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// Words on the scoreboard and in menus that are never names.
-const NOT_NAMES: &[&str] = &[
-    "team", "teams", "cash", "kills", "deaths", "assists", "revives", "score", "combat", "support", "objective", "ping",
-    "name", "players", "player", "round", "rounds", "eliminated", "spectating", "contestants", "vault", "cashout",
-    "cashouts", "total", "points", "time", "class", "light", "medium", "heavy", "ranked", "tournament", "world",
-    "tour", "quick", "final", "finals", "the", "your", "you", "party", "squad", "lobby", "match", "mute", "report",
-];
 
 /// Lowercase and fold the letters text recognition mixes up (0/o, 1/l/i/|, 5/s), so "Junz1v" finds "Junziv".
 pub fn norm(s: &str) -> String {
@@ -53,58 +46,128 @@ fn strip_tags(line: &str) -> String {
     out.trim().to_string()
 }
 
-/// Finds ranked players among the text lines read from the screen. Pure, so it is unit tested.
-pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Vec<Value> {
-    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        let base = r.name.split('#').next().unwrap_or("");
-        for n in [base, r.steam.as_str(), r.psn.as_str(), r.xbox.as_str()] {
-            let k = norm(n);
-            if k.chars().count() >= 3 {
-                let v = index.entry(k).or_default();
-                if !v.contains(&i) {
-                    v.push(i);
-                }
+/// OCR mixes digits up with letters in the #1234 part: read them back as digits.
+fn digits(s: &str) -> Option<String> {
+    let d: String = s
+        .chars()
+        .map(|c| match c {
+            'o' | 'O' | 'D' | 'Q' => '0',
+            'l' | 'I' | 'i' | '|' | '!' => '1',
+            'S' | 's' => '5',
+            'B' => '8',
+            'Z' | 'z' => '2',
+            c => c,
+        })
+        .collect();
+    (d.len() == 4 && d.chars().all(|c| c.is_ascii_digit())).then_some(d)
+}
+
+/// The Embark IDs ("NAME#1234") in the text read from the screen, as (folded name, discriminator).
+/// The scoreboard always shows the #1234 part (greyed), so plain words, team names ("THE BIG SPLASH") and menu
+/// text never count.
+pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for line in lines {
+        let clean = strip_tags(line);
+        let words: Vec<&str> = clean.split_whitespace().collect();
+        for (j, w) in words.iter().enumerate() {
+            // "NAME#1234", or "NAME #1234" when the reader puts a space before the greyed part
+            let (name, tail) = match w.find('#') {
+                Some(0) if j > 0 => (words[j - 1].to_string(), w[1..].to_string()),
+                Some(i) if i > 0 => (w[..i].to_string(), w[i + 1..].to_string()),
+                _ => continue,
+            };
+            let Some(d) = digits(tail.get(..4).unwrap_or(&tail)) else { continue };
+            let n = norm(name.trim_end_matches('#'));
+            if n.chars().count() >= 2 && !out.contains(&(n.clone(), d.clone())) {
+                out.push((n, d));
             }
         }
     }
-    let mut cands: Vec<String> = vec![];
-    for line in lines {
-        let clean = strip_tags(line);
-        cands.push(clean.clone());
-        let words: Vec<&str> = clean.split_whitespace().collect();
-        for (j, w) in words.iter().enumerate() {
-            cands.push(w.to_string());
-            if j + 1 < words.len() {
-                cands.push(format!("{} {}", w, words[j + 1]));
-            }
+    out
+}
+
+/// Same name, or one misread letter in a name of 6 letters or more (same length: text recognition swaps letters,
+/// it rarely drops one; "CHEEPIE" is not "CheepieX").
+fn same_name(read: &str, real: &str) -> bool {
+    read == real || (read.chars().count() == real.chars().count() && real.chars().count() >= 6 && edits(read, real) == 1)
+}
+
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// What one Tab press found.
+pub struct Scan {
+    pub players: Vec<Value>,
+    /// Embark IDs read on the screen (ranked or not): a match scoreboard shows 8 to 12
+    pub ids: usize,
+    /// the player's own Embark ID was on the screen
+    pub me_seen: bool,
+}
+
+impl Scan {
+    /// Only a real match scoreboard counts: the player's own ID and 3 more, or 6 IDs. In the menus
+    /// (lobby, career, leaderboards) nothing is shown.
+    pub fn is_scoreboard(&self) -> bool {
+        // a pop-up (one ID at most) or the menus never get there; a scoreboard shows 8 to 12
+        (self.me_seen && self.ids >= 4) || self.ids >= 6
+    }
+}
+
+/// Finds ranked players among the text lines read from the screen. Pure, so it is unit tested.
+/// A player counts only when the whole Embark ID matches: the #1234 exactly, the name exactly after folding the
+/// letters text recognition mixes up, or with one misread letter (see same_name).
+pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
+    let ids = embark_ids(lines);
+    let split = |full: &str| -> Option<(String, String)> {
+        let (n, d) = full.rsplit_once('#')?;
+        Some((norm(n), d.to_string()))
+    };
+    let me_id = split(me.trim());
+    let me_seen = me_id.as_ref().is_some_and(|m| ids.iter().any(|(n, d)| d == &m.1 && same_name(n, &m.0)));
+    let mut by_disc: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some((_, d)) = split(&r.name) {
+            by_disc.entry(d).or_default().push(i);
         }
     }
     let me_l = me.trim().to_lowercase();
     let mut seen: Vec<usize> = vec![];
     let mut out: Vec<(u32, Value)> = vec![];
-    for c in cands {
-        let k = norm(&c);
-        if k.chars().count() < 4 || NOT_NAMES.contains(&k.as_str()) || k.chars().all(|ch| ch.is_ascii_digit()) {
-            continue;
-        }
-        let Some(ids) = index.get(&k) else { continue };
-        let best = *ids.iter().min_by_key(|&&i| rows[i].rank).unwrap();
+    for (n, d) in &ids {
+        let Some(cands) = by_disc.get(d) else { continue };
+        let hit = cands
+            .iter()
+            .filter_map(|&i| {
+                let (rn, _) = split(&rows[i].name)?;
+                same_name(n, &rn).then(|| (edits(n, &rn), i))
+            })
+            .min();
+        let Some((_, best)) = hit else { continue };
         if seen.contains(&best) {
             continue;
         }
         seen.push(best);
         let r = &rows[best];
-        let is_me = !me_l.is_empty()
-            && (r.name.to_lowercase() == me_l || r.name.to_lowercase().starts_with(&format!("{me_l}#")));
+        let is_me = !me_l.is_empty() && r.name.to_lowercase() == me_l;
         out.push((
             r.rank,
             json!({"name": r.name, "rank": r.rank, "league": league_slug(r.league), "leagueName": embark::league_name(r.league),
-                   "score": r.score, "club": r.club, "me": is_me, "more": ids.len() - 1}),
+                   "score": r.score, "club": r.club, "me": is_me, "more": 0}),
         ));
     }
     out.sort_by_key(|(rank, _)| *rank);
-    out.into_iter().map(|(_, v)| v).take(12).collect()
+    Scan { players: out.into_iter().map(|(_, v)| v).take(12).collect(), ids: ids.len(), me_seen }
 }
 
 pub enum ScanOut {
@@ -142,7 +205,9 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
         } else {
             held = Duration::ZERO;
         }
-        if held >= Duration::from_millis(300) && last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        // never while the lobby ranks panel is on screen: the picture would read the panel's own names
+        let panel_up = crate::overlay::PANEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+        if held >= Duration::from_millis(300) && !panel_up && last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
             last = Some(Instant::now());
             // the ranked board: the one the rank watcher already has, or our own copy (refreshed every 30 min)
             let board = cache.lock().unwrap().clone().or_else(|| {
@@ -158,8 +223,14 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
                 (None, _) => out(ScanOut::Note("Could not load the ranked board".into())),
                 (_, Err(e)) => out(ScanOut::Note(e)),
                 (Some(b), Ok(lines)) => {
-                    let players = match_lines(&lines, &b.rows, &me);
-                    out(ScanOut::Panel(json!({"players": players, "read": lines.len()})));
+                    let scan = match_lines(&lines, &b.rows, &me);
+                    if scan.is_scoreboard() {
+                        out(ScanOut::Panel(json!({"players": scan.players, "read": scan.ids})));
+                    } else {
+                        // Tab in the menus, or the scoreboard was not open yet: show nothing, try again soon
+                        crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", scan.ids));
+                        last = Some(Instant::now() - Duration::from_secs(8));
+                    }
                 }
             }
         }
@@ -299,24 +370,54 @@ mod tests {
     }
 
     #[test]
-    fn finds_names_through_ocr_mistakes_and_tags() {
+    fn only_whole_embark_ids_count() {
         let rows = vec![
             row(1, "perzzonTTV#5485", "perzzon", 21),
             row(168, "Junziv.TTV#4352", "Jun", 19),
-            row(900, "Same#0001", "", 15),
-            row(950, "Same#0002", "", 15),
-            row(5000, "Team#1111", "", 10),
+            row(8880, "TheBigSplash#6897", "", 13),
+            row(9891, "Splashhh#4412", "", 13),
+            row(4000, "CheepieX#8383", "", 14),
         ];
-        let lines: Vec<String> = ["[FPS] Junz1v.TTV", "KILLS ASSISTS REVIVES", "perzzonTTV 12 3", "Same", "TEAM 2", "1234"]
+        // the scoreboard from the bug report: team name THE BIG SPLASH, nobody ranked, own ID at the top
+        let lines: Vec<String> = [
+            "SCOREBOARD", "THE BIG SPLASH", "$20,000", "M [FLOPP] TTVKIANFLOPPAYT#3972 16 5 10 0", "L [404AM] OCAMS#0662 13 11 7 0",
+            "M [R4G] DUBASER#4312", "L 1998FPS#1105", "L CHEEPIE#8383", "M [RGS] TULSKIYTOKAR#3792", "AZEZ #6061",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let toast = vec!["THE FINALS detected".to_string(), "Watching TTVKianFloppaYT#3972 for rank changes".to_string()];
+        assert!(!match_lines(&toast, &rows, "TTVKianFloppaYT#3972").is_scoreboard());
+        let scan = match_lines(&lines, &rows, "TTVKianFloppaYT#3972");
+        assert!(scan.players.is_empty(), "{:?}", scan.players);
+        assert!(scan.me_seen && scan.is_scoreboard());
+        assert_eq!(scan.ids, 7);
+
+        // ranked players found through OCR mistakes in the name and the number, never by name alone
+        let lines: Vec<String> = ["[FPS] Junz1v.TTV#4352", "PERZZONTTV #54B5", "perzzon", "Splash", "TheBigSplash"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let found = match_lines(&lines, &rows, "Junziv.TTV#4352");
-        let names: Vec<&str> = found.iter().map(|v| v["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["perzzonTTV#5485", "Junziv.TTV#4352", "Same#0001"]);
-        assert_eq!(found[1]["me"], true);
-        assert_eq!(found[2]["more"], 1);
-        assert_eq!(found[0]["league"], "ruby");
+        let scan = match_lines(&lines, &rows, "Junziv.TTV#4352");
+        let names: Vec<&str> = scan.players.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["perzzonTTV#5485", "Junziv.TTV#4352"]);
+        assert_eq!(scan.players[1]["me"], true);
+        assert_eq!(scan.players[0]["league"], "ruby");
+        assert!(scan.me_seen);
+    }
+
+    #[test]
+    fn menus_are_not_a_scoreboard() {
+        let rows = vec![row(3, "RubyGuy#1234", "", 21)];
+        // the ranked leaderboard in the game's menu: ranked names with numbers, but not the player's own
+        let lines: Vec<String> = ["LEADERBOARD", "RUBY", "RubyGuy#1234 51,000"].iter().map(|s| s.to_string()).collect();
+        let scan = match_lines(&lines, &rows, "TTVKianFloppaYT#3972");
+        assert_eq!(scan.players.len(), 1);
+        assert!(!scan.is_scoreboard());
+        // one wrong letter is fine only in longer names, and never in the number
+        assert!(match_lines(&["RubyGuy#1235".to_string()], &rows, "").players.is_empty());
+        assert!(match_lines(&["RubyGux#1234".to_string()], &rows, "").players.len() == 1);
+        assert!(match_lines(&["Ruby#1234".to_string()], &rows, "").players.is_empty());
     }
 
     #[test]

@@ -13,6 +13,9 @@ use wry::{WebContext, WebView, WebViewBuilder};
 use crate::UserEvent;
 use crate::settings::Settings;
 
+/// The lobby ranks panel is on screen (the scoreboard reader waits until it is gone, so it never reads it).
+pub static PANEL_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Toast,
@@ -217,11 +220,17 @@ impl Overlay {
             self.place(s);
         }
         self.visible = true;
+        if self.kind == Kind::Panel {
+            PANEL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         show_no_focus(&self.window);
     }
 
     pub fn hide(&mut self) {
         self.visible = false;
+        if self.kind == Kind::Panel {
+            PANEL_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         hide_window(&self.window);
     }
 }
