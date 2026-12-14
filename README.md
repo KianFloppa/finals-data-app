@@ -1,7 +1,9 @@
 # FINALS DATA for PC
 
-A free app for **Windows and Linux** that shows a pop-up on top of THE FINALS a few minutes after each match: your new
-rank, how many places you moved, your score change and promotions, with a short sound. The app window is the
+A free app for **Windows and Linux** that puts ranks right over THE FINALS. Hold your scoreboard key and a small panel
+shows where everyone in your lobby ranks, in the mode you play or their best other mode (lobby ranks, off by default).
+A few minutes after each match a pop-up shows your own new rank, how many places you moved, your score change and
+promotions, with a sound you pick. One OBS link puts the same pop-ups on stream at the same second. The app window is the
 [FINALS DATA](https://thefinals-data.pages.dev) site itself, so leaderboards, weapons and your profile are in the same app.
 Written in Rust.
 
