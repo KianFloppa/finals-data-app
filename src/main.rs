@@ -60,6 +60,8 @@ pub enum UserEvent {
     Menu(MenuEvent),
     Show,
     Update(Option<update::UpdateInfo>, bool),
+    /// Result of "Check for updates" (tray or settings page).
+    UpdateChecked(Result<Option<update::UpdateInfo>, String>),
 }
 
 struct MainWindow {
@@ -73,6 +75,7 @@ struct TrayParts {
     show: MenuItem,
     settings: MenuItem,
     pause: CheckMenuItem,
+    update: MenuItem,
     quit: MenuItem,
 }
 
@@ -91,6 +94,10 @@ struct App {
     scan_note: String,
     proxy: EventLoopProxy<UserEvent>,
     args: Vec<String>,
+    /// Update version already announced with a pop-up; and one waiting for the game to close.
+    announced: Option<String>,
+    announce_later: bool,
+    game_running: bool,
 }
 
 fn icon(size: u32) -> Option<Icon> {
@@ -206,6 +213,8 @@ impl App {
             "updateMsg": self.update_msg,
             "scanNote": self.scan_note,
             "tray": self.tray.is_some(),
+            "customUp": settings::custom_sound("up").is_some(),
+            "customDown": settings::custom_sound("down").is_some(),
         })
     }
 
@@ -267,6 +276,47 @@ impl App {
         }
     }
 
+    /// "Version x is ready" pop-up, once per version, never in the middle of a match.
+    fn announce_update(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let Some(u) = self.update.clone() else { return };
+        if !self.s.notify_update || self.announced.as_deref() == Some(u.version.as_str()) {
+            return;
+        }
+        if self.game_running {
+            self.announce_later = true;
+            return;
+        }
+        self.announced = Some(u.version.clone());
+        self.announce_later = false;
+        let mut lines = vec![];
+        if !u.notes.is_empty() {
+            lines.push(u.notes.clone());
+        }
+        lines.push("Update from the app window or the tray menu".to_string());
+        self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":format!("Version {} is ready", u.version),
+            "lines":lines,"league":"","sound":""}));
+    }
+
+    fn check_update_now(&mut self) {
+        self.update_msg = "Checking for updates...".into();
+        self.push_state();
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = p.send_event(UserEvent::UpdateChecked(update::check()));
+        });
+    }
+
+    fn install_update(&mut self) {
+        if let Some(u) = self.update.clone() {
+            if system::game_pid().is_some() {
+                self.update_msg = "Close THE FINALS first, the app never restarts while you play.".into();
+            } else if let Err(e) = update::install(&u, &self.args) {
+                self.update_msg = e;
+            }
+            self.push_state();
+        }
+    }
+
     fn on_site(&mut self, target: &EventLoopWindowTarget<UserEvent>, msg: &str) {
         #[cfg(debug_assertions)]
         eprintln!("site says: {msg}");
@@ -310,7 +360,10 @@ impl App {
                 }
                 "sound" => {
                     self.ensure_overlay(target, overlay::Kind::Toast);
-                    let name = v["name"].as_str().unwrap_or("steel").to_string();
+                    let mut name = v["name"].as_str().unwrap_or("rhea").to_string();
+                    if name == "custom" {
+                        name = if v["which"] == "down" { "custom_down".into() } else { "custom_up".into() };
+                    }
                     if let Some(o) = &self.toast {
                         o.play(&name, self.s.volume);
                     }
@@ -321,19 +374,38 @@ impl App {
             "check" => {
                 let _ = self.watch_tx.send(watch::Cmd::CheckNow);
             }
+            "checkupdate" => self.check_update_now(),
+            "reset" => {
+                // "keys": one section's settings; no keys: everything (the player name always stays)
+                let keys: Option<Vec<String>> =
+                    v["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect());
+                let s = settings::reset(&self.s, keys.as_deref());
+                self.apply(s);
+            }
+            "soundfile" => {
+                // the player's own sound: a data URL from a file they picked on the settings page
+                let which = v["which"].as_str().unwrap_or("");
+                let data = v["data"].as_str().unwrap_or("");
+                match settings::save_custom_sound(which, data) {
+                    Ok(()) => {
+                        let mut s = self.s.clone();
+                        if which == "up" { s.sound_up = "custom".into() } else { s.sound_down = "custom".into() }
+                        self.update_msg.clear();
+                        self.apply(s);
+                        for o in [&self.toast, &self.panel].into_iter().flatten() {
+                            o.load_custom_sounds();
+                        }
+                    }
+                    Err(e) => {
+                        self.update_msg = e;
+                        self.push_state();
+                    }
+                }
+            }
             "show" => {
                 let _ = self.watch_tx.send(watch::Cmd::ShowRank);
             }
-            "update" => {
-                if let Some(u) = self.update.clone() {
-                    if system::game_pid().is_some() {
-                        self.update_msg = "Close THE FINALS first, the app never restarts while you play.".into();
-                    } else if let Err(e) = update::install(&u, &self.args) {
-                        self.update_msg = e;
-                    }
-                    self.push_state();
-                }
-            }
+            "update" => self.install_update(),
             "open" => {
                 if let Some(u) = v["url"].as_str() {
                     system::open_link(u);
@@ -456,6 +528,9 @@ fn main() {
         scan_note: String::new(),
         proxy,
         args,
+        announced: None,
+        announce_later: false,
+        game_running: false,
     };
 
     event_loop.run(move |event, target, cf| {
@@ -463,6 +538,16 @@ fn main() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 app.tray = make_tray();
+                if let Some((ver, notes)) = update::take_notice() {
+                    if app.s.notify_update {
+                        let mut lines = vec![];
+                        if !notes.is_empty() {
+                            lines.push(notes);
+                        }
+                        app.toast(target, &json!({"cls":"up","kicker":"FINALS DATA UPDATED","big":"","side":format!("Now on version {ver}"),
+                            "lines":lines,"league":"","sound":""}));
+                    }
+                }
                 if !start_hidden || app.tray.is_none() {
                     #[cfg(debug_assertions)]
                     let start = std::env::var("FD_PATH").unwrap_or_else(|_| if first_run { "/app/".into() } else { String::new() });
@@ -515,8 +600,14 @@ fn main() {
                         app.ensure_overlay(target, overlay::Kind::Panel);
                     }
                 }
+                let running = st["game"] == true;
+                let closed_now = app.game_running && !running;
+                app.game_running = running;
                 app.status = st;
                 app.push_state();
+                if closed_now && app.announce_later {
+                    app.announce_update(target);
+                }
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Panel(p))) => {
                 app.scan_note.clear();
@@ -538,9 +629,33 @@ fn main() {
                             app.update_msg = e;
                         }
                     }
+                    if let Some(t) = &app.tray {
+                        t.update.set_text(format!("Update to version {}", info.version));
+                    }
                     app.update = Some(info);
                     app.push_state();
+                    app.announce_update(target);
                 }
+            }
+            Event::UserEvent(UserEvent::UpdateChecked(r)) => {
+                match r {
+                    Ok(Some(info)) => {
+                        app.update_msg.clear();
+                        if let Some(t) = &app.tray {
+                            t.update.set_text(format!("Update to version {}", info.version));
+                        }
+                        app.update = Some(info);
+                        app.announced = None;
+                        app.announce_update(target);
+                    }
+                    Ok(None) => {
+                        app.update_msg = format!("You have the newest version ({}).", update::VERSION);
+                        app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Up to date",
+                            "lines":[format!("You have the newest version, {}", update::VERSION)],"league":"","sound":""}));
+                    }
+                    Err(e) => app.update_msg = format!("Could not check for updates: {e}"),
+                }
+                app.push_state();
             }
             Event::UserEvent(UserEvent::Tray(e)) => {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
@@ -559,6 +674,8 @@ fn main() {
                 } else if id == t.pause.id() {
                     let s = Settings { paused: t.pause.is_checked(), ..app.s.clone() };
                     app.apply(s);
+                } else if id == t.update.id() {
+                    if app.update.is_some() { app.install_update() } else { app.check_update_now() }
                 } else if id == t.quit.id() {
                     *cf = ControlFlow::Exit;
                 }
@@ -573,10 +690,13 @@ fn make_tray() -> Option<TrayParts> {
     let show = MenuItem::new("Show my rank now", true, None);
     let settings = MenuItem::new("Overlay settings", true, None);
     let pause = CheckMenuItem::new("Pause pop-ups", true, Settings::load().paused, None);
+    let update = MenuItem::new("Check for updates", true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&open, &show, &settings, &PredefinedMenuItem::separator(), &pause, &PredefinedMenuItem::separator(), &quit])
-        .ok()?;
+    menu.append_items(&[
+        &open, &show, &settings, &PredefinedMenuItem::separator(), &pause, &update, &PredefinedMenuItem::separator(), &quit,
+    ])
+    .ok()?;
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
     let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
     let tray = TrayIconBuilder::new()
@@ -586,5 +706,5 @@ fn make_tray() -> Option<TrayParts> {
         .with_icon(icon)
         .build()
         .ok()?;
-    Some(TrayParts { _icon: tray, open, show, settings, pause, quit })
+    Some(TrayParts { _icon: tray, open, show, settings, pause, update, quit })
 }

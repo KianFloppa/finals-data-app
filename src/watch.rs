@@ -73,6 +73,8 @@ impl From<&Row> for Seen {
 
 struct Tracked {
     info: BoardInfo,
+    /// Steam, PlayStation, Xbox name and club of the player on this board (to show "is this you?").
+    plat: [String; 4],
     unit: String,
     updated: u64,
     now: Option<Seen>,
@@ -154,6 +156,8 @@ pub struct Watcher {
     lookup_pending: bool,
     looking: bool,
     resolved: Option<String>,
+    /// The typed name (without #1234) belongs to several players: the settings page asks to pick one.
+    ambiguous: bool,
 }
 
 impl Watcher {
@@ -162,7 +166,7 @@ impl Watcher {
         Watcher {
             s, rx, out, cache, boards: HashMap::new(), order: vec![], game: None, game_checked: None, exited: None,
             discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false,
-            lookup_pending: !s_player_empty(), looking: false, resolved: None,
+            lookup_pending: !s_player_empty(), looking: false, resolved: None, ambiguous: false,
         }
     }
 
@@ -207,6 +211,7 @@ impl Watcher {
         self.error.clear();
         self.last_fetch = 0;
         self.resolved = None;
+        self.ambiguous = false;
     }
 
     fn active(&self) -> bool {
@@ -337,6 +342,9 @@ impl Watcher {
             self.order.push(slug.clone());
         }
         let row = embark::find(&b.rows, &self.s.player).cloned();
+        if row.is_none() && embark::count_same_name(&b.rows, &self.s.player) > 1 {
+            self.ambiguous = true;
+        }
         if let Some(r) = &row {
             if !r.name.is_empty() && !r.name.eq_ignore_ascii_case(&self.s.player) && self.resolved.as_deref() != Some(r.name.as_str()) {
                 self.resolved = Some(r.name.clone());
@@ -355,6 +363,7 @@ impl Watcher {
             name: String::new(),
             next: Instant::now(),
             after_exit: false,
+            plat: Default::default(),
         });
         let fresh = b.updated != t.updated;
         let old = t.now.clone();
@@ -365,6 +374,7 @@ impl Watcher {
         t.unit = b.unit.clone();
         if let Some(r) = &row {
             t.name = r.name.clone();
+            t.plat = [r.steam.clone(), r.psn.clone(), r.xbox.clone(), r.club.clone()];
         }
         // when to read again: just after Embark's next refresh; if Embark is late, check every 90 s for a while
         t.next = if new.is_none() && old.is_none() {
@@ -383,7 +393,8 @@ impl Watcher {
             let label = t.info.label();
             let (unit, ranked) = (t.unit.clone(), t.info.ranked());
             t.now = new.clone();
-            if !self.s.paused && self.s.overlay {
+            let muted = self.s.muted.iter().any(|m| m.eq_ignore_ascii_case(&label));
+            if !self.s.paused && self.s.overlay && !muted {
                 let o = old.map(|x| (x.rank, x.score, x.league));
                 let n = new.map(|x| (x.rank, x.score, x.league));
                 if let Some(toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
@@ -480,6 +491,9 @@ impl Watcher {
             "game": self.game.is_some(),
             "watching": self.active(),
             "looking": self.looking,
+            "ambiguous": self.ambiguous && boards.is_empty(),
+            "who": self.order.iter().filter_map(|k| self.boards.get(k)).find(|t| t.now.is_some() && !t.name.is_empty())
+                .map(|t| json!({"name": t.name, "steam": t.plat[0], "psn": t.plat[1], "xbox": t.plat[2], "club": t.plat[3]})),
             "boards": boards,
             "checked": self.last_fetch,
             "error": self.error,

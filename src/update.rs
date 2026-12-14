@@ -89,10 +89,25 @@ pub fn install(info: &UpdateInfo, args: &[String]) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("could not replace the program: {e}"));
     }
+    // the new version shows "updated to ..." with these notes on its first start
+    let _ = std::fs::write(
+        crate::settings::config_dir().join("updated.json"),
+        serde_json::json!({"version": info.version, "notes": info.notes}).to_string(),
+    );
     let mut a: Vec<String> = args.iter().filter(|a| a.as_str() != "--updated").cloned().collect();
     a.push("--updated".into());
     let _ = std::process::Command::new(&exe).args(&a).spawn();
     std::process::exit(0);
+}
+
+/// After an update: the version and notes it installed (read once, then removed).
+pub fn take_notice() -> Option<(String, String)> {
+    let path = crate::settings::config_dir().join("updated.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let ver = v["version"].as_str()?.to_string();
+    (ver == VERSION).then(|| (ver, v["notes"].as_str().unwrap_or("").to_string()))
 }
 
 /// Removes the copy left over from the last update.

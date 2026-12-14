@@ -9,18 +9,24 @@ Written in Rust.
 
 ## Features
 
-- **Rank pop-ups** for Ranked and every live mode board you are on: new rank, places up or down, score, promotions and
-  demotions, entering or dropping out of the top 10,000. Climbs and drops can be switched on or off separately, and
-  "other players moved me" pop-ups get a minimum number of places.
+- **Rank pop-ups for every mode** you are on (Ranked, Team Deathmatch, Blast Off, PowerShift, Quick Cash, World Tour and
+  the rest): new rank, places up or down, points, promotions and demotions, entering or dropping out of the top 10,000.
+  By default a pop-up comes when your points change because you played. "Every time my rank changes" (off by default)
+  also shows rank changes caused by other players, with a minimum number of places. Each mode can be switched off.
 - **Your rank when the game starts**, and a **session summary** when it closes (score and rank change on every board).
-- **5 sounds** (separate ones for climbs and drops), volume, position (5 corners), size and how long a pop-up stays.
+- **9 sounds** (separate ones for climbs and drops) or **your own sound file** (mp3, ogg, wav), volume, position
+  (5 spots), size and how long a pop-up stays. Every section has a Reset button, plus "reset all" (keeps your player).
 - **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
   "This is me" on a player page also sets the name the overlay watches.
 - **Lobby ranks (experimental, off by default):** hold Tab on the scoreboard and a panel shows which players in your
   lobby are in the ranked top 10,000, with league and rank.
 - **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
   Only one copy runs at a time.
+- **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and
+  the settings show the Steam, PlayStation and Xbox names and club Embark lists for it, so a wrong pick is easy to spot.
+  The app and the site's "Me" profile always hold the same player.
 - **Self-update:** checked against a SHA-256 before anything is replaced, and never while THE FINALS is running.
+  A pop-up says when an update is ready (never during a match) and after it installed; "Check for updates" in the tray.
 
 ## How it gets the data
 
@@ -28,6 +34,16 @@ Embark publishes the top 10,000 of every THE FINALS leaderboard at `id.embark.ga
 refreshes each board about every 15 minutes, so the app reads each board you are on once, right after its next refresh
 (about 0.5 MB), and only while the game is running. That is also why a pop-up comes a few minutes after a match, not
 right away. Only players in a board's top 10,000 can be shown; that is all Embark makes public.
+
+## Is it allowed?
+
+Embark's [Anti-Cheat FAQ](https://id.embark.games/the-finals/support/faq/44-anti-cheat-policy-faq) (last updated
+2025-07-17, checked 2026-12-14) allows overlays and game assistants only if they do not interfere with gameplay or give an
+unfair advantage; the [Fair Play Guidelines](https://id.embark.games/support/faq/76-the-finals-fair-play-guidelines) ban
+overlays that alter the gameplay experience. The rank pop-ups show only your own public leaderboard rank after matches,
+in a separate window, and change nothing in the game. **Lobby ranks** shows other players' ranks during a match, which
+Embark could see as an advantage, so it is off by default and marked experimental. No app can promise zero risk:
+Embark has the final word on what is fair.
 
 ## Why anti-cheat has nothing to detect
 
@@ -103,7 +119,7 @@ The code is MIT licensed (see `LICENSE`). Not covered by it:
 
 - `assets/leagues/`: THE FINALS league icons, which belong to Embark Studios. They are used here only to show leagues, as on
   the FINALS DATA site.
-- `assets/sounds/`: Kenney sounds, CC0 (see `assets/sounds/CREDITS.md`).
+- `assets/sounds/`: Android Open Source Project notification sounds, Apache License 2.0 (see `assets/sounds/CREDITS.md`).
 - `assets/fonts/`: Inter and Barlow Condensed, SIL Open Font License (license files next to them).
 
 Fan project by [KianFloppa](https://kianfloppa.pages.dev). Not affiliated with or endorsed by Embark Studios.

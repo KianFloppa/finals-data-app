@@ -175,6 +175,16 @@ pub fn find<'a>(rows: &'a [Row], who: &str) -> Option<&'a Row> {
     }
 }
 
+/// How many players share a name typed without "#1234" (more than one means: ask which one).
+pub fn count_same_name(rows: &[Row], who: &str) -> usize {
+    let w = who.trim().to_lowercase();
+    if w.is_empty() || w.contains('#') {
+        return 0;
+    }
+    let pre = format!("{w}#");
+    rows.iter().filter(|r| r.name.to_lowercase().starts_with(&pre)).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +233,8 @@ mod tests {
         assert_eq!(find(&rows, "Junziv.TTV").unwrap().rank, 1);
         assert_eq!(find(&rows, "jun").unwrap().rank, 1);
         assert!(find(&rows, "Same").is_none());
+        assert_eq!(count_same_name(&rows, "same"), 2);
+        assert_eq!(count_same_name(&rows, "Same#0001"), 0);
         assert!(find(&rows, "").is_none());
     }
 

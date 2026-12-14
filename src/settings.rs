@@ -37,6 +37,10 @@ pub struct Settings {
     pub autostart: bool,
     pub close_to_tray: bool,
     pub paused: bool,
+    /// Boards without pop-ups, by their name ("Team Deathmatch", "Ranked"...), so it lasts across seasons.
+    pub muted: Vec<String>,
+    /// Pop-up when an app update is ready, and one after it installed.
+    pub notify_update: bool,
 }
 
 impl Default for Settings {
@@ -47,12 +51,12 @@ impl Default for Settings {
             notify_gain: true,
             notify_drop: true,
             notify_pushed: false,
-            pushed_min: 50,
+            pushed_min: 1,
             hello: true,
             summary: true,
             sound: true,
-            sound_up: "steel".into(),
-            sound_down: "soft".into(),
+            sound_up: "rhea".into(),
+            sound_down: "titan".into(),
             volume: 60,
             corner: "top-right".into(),
             scale: 100,
@@ -63,11 +67,14 @@ impl Default for Settings {
             autostart: false,
             close_to_tray: true,
             paused: false,
+            muted: vec![],
+            notify_update: true,
         }
     }
 }
 
-pub const SOUNDS_UP: &[&str] = &["steel", "pluck", "bright", "soft", "tap", "none"];
+/// Built-in sounds (Android Open Source Project, see assets/sounds/CREDITS.md), "custom" = the player's own file.
+pub const SOUNDS: &[&str] = &["rhea", "carme", "tethys", "europa", "ariel", "ceres", "titan", "iapetus", "salacia", "custom", "none"];
 pub const CORNERS: &[&str] = &["top-right", "top-left", "top-center", "bottom-right", "bottom-left"];
 
 fn pick(v: &str, allowed: &[&str], default: &str) -> String {
@@ -79,13 +86,20 @@ impl Settings {
         let d = Settings::default();
         self.player = self.player.trim().chars().filter(|c| !c.is_control()).take(64).collect();
         self.pushed_min = self.pushed_min.clamp(1, 5000);
-        self.sound_up = pick(&self.sound_up, SOUNDS_UP, &d.sound_up);
-        self.sound_down = pick(&self.sound_down, SOUNDS_UP, &d.sound_down);
+        self.sound_up = pick(&self.sound_up, SOUNDS, &d.sound_up);
+        self.sound_down = pick(&self.sound_down, SOUNDS, &d.sound_down);
         self.volume = self.volume.min(100);
         self.corner = pick(&self.corner, CORNERS, &d.corner);
         self.scale = self.scale.clamp(60, 200);
         self.seconds = self.seconds.clamp(3, 30);
         self.scan_side = pick(&self.scan_side, &["left", "right"], &d.scan_side);
+        self.muted = self
+            .muted
+            .iter()
+            .map(|m| m.trim().chars().filter(|c| !c.is_control()).take(40).collect::<String>())
+            .filter(|m| !m.is_empty())
+            .take(40)
+            .collect();
         self
     }
 
@@ -107,6 +121,51 @@ impl Settings {
             }
         }
     }
+}
+
+/// The player's own sound for "up" or "down", kept as a data URL (audio only, at most 2 MB).
+pub fn custom_sound(which: &str) -> Option<String> {
+    if which != "up" && which != "down" {
+        return None;
+    }
+    std::fs::read_to_string(config_dir().join(format!("sound-{which}.txt"))).ok().filter(|d| valid_sound(d))
+}
+
+pub fn valid_sound(data: &str) -> bool {
+    const OK: &[&str] = &["audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/x-wav", "audio/wave", "audio/webm", "audio/aac", "audio/flac", "audio/x-flac", "audio/mp4", "audio/x-m4a"];
+    let Some(rest) = data.strip_prefix("data:") else { return false };
+    let Some((mime, b64)) = rest.split_once(";base64,") else { return false };
+    OK.contains(&mime) && b64.len() <= 2_800_000 && b64.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+}
+
+pub fn save_custom_sound(which: &str, data: &str) -> Result<(), String> {
+    if which != "up" && which != "down" {
+        return Err("unknown slot".into());
+    }
+    if !valid_sound(data) {
+        return Err("Use an mp3, ogg or wav file of at most 2 MB".into());
+    }
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(format!("sound-{which}.txt")), data).map_err(|e| e.to_string())
+}
+
+/// Puts the given settings back to their defaults; the player name always stays.
+pub fn reset(cur: &Settings, keys: Option<&[String]>) -> Settings {
+    let d = Settings::default();
+    let mut a = serde_json::to_value(cur).unwrap_or_default();
+    let b = serde_json::to_value(&d).unwrap_or_default();
+    if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object()) {
+        for (k, v) in b {
+            if k == "player" {
+                continue;
+            }
+            if keys.is_none_or(|ks| ks.iter().any(|x| x == k)) {
+                a.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    serde_json::from_value::<Settings>(a).unwrap_or(d).clean()
 }
 
 fn env_path(k: &str) -> Option<PathBuf> {
@@ -148,9 +207,32 @@ mod tests {
         assert_eq!(s.scale, 60);
         assert_eq!(s.seconds, 30);
         assert_eq!(s.corner, "top-right");
-        assert_eq!(s.sound_up, "steel");
+        assert_eq!(s.sound_up, "rhea");
         assert_eq!(s.player, "Name#1234");
     }
+    #[test]
+    fn reset_keeps_the_player_and_only_the_asked_keys() {
+        let cur = Settings { player: "A#1".into(), volume: 10, scale: 150, ..Default::default() };
+        let r = reset(&cur, Some(&["volume".to_string()]));
+        assert_eq!((r.player.as_str(), r.volume, r.scale), ("A#1", 60, 150));
+        let r = reset(&cur, None);
+        assert_eq!((r.player.as_str(), r.volume, r.scale), ("A#1", 60, 100));
+    }
+
+    #[test]
+    fn only_audio_data_urls_are_kept() {
+        assert!(valid_sound("data:audio/ogg;base64,T2dnUw=="));
+        assert!(!valid_sound("data:text/html;base64,PGI+"));
+        assert!(!valid_sound("data:audio/ogg;base64,<script>"));
+        assert!(!valid_sound("https://x"));
+    }
+
+    #[test]
+    fn old_sound_names_fall_back_to_the_new_defaults() {
+        let s = Settings { sound_up: "steel".into(), sound_down: "soft".into(), ..Default::default() }.clean();
+        assert_eq!((s.sound_up.as_str(), s.sound_down.as_str()), ("rhea", "titan"));
+    }
+
     #[test]
     fn unknown_fields_and_missing_fields_are_fine() {
         let s: Settings = serde_json::from_str(r#"{"player":"A#1","future":1}"#).unwrap();

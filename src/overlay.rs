@@ -41,11 +41,15 @@ pub fn html() -> String {
         "diamond-1", "ruby"
     );
     let sounds: Vec<(&str, &[u8])> = vec![
-        ("steel", include_bytes!("../assets/sounds/steel.ogg")),
-        ("pluck", include_bytes!("../assets/sounds/pluck.ogg")),
-        ("bright", include_bytes!("../assets/sounds/bright.ogg")),
-        ("soft", include_bytes!("../assets/sounds/soft.ogg")),
-        ("tap", include_bytes!("../assets/sounds/tap.ogg")),
+        ("rhea", include_bytes!("../assets/sounds/rhea.ogg")),
+        ("carme", include_bytes!("../assets/sounds/carme.ogg")),
+        ("tethys", include_bytes!("../assets/sounds/tethys.ogg")),
+        ("europa", include_bytes!("../assets/sounds/europa.ogg")),
+        ("ariel", include_bytes!("../assets/sounds/ariel.ogg")),
+        ("ceres", include_bytes!("../assets/sounds/ceres.ogg")),
+        ("titan", include_bytes!("../assets/sounds/titan.ogg")),
+        ("iapetus", include_bytes!("../assets/sounds/iapetus.ogg")),
+        ("salacia", include_bytes!("../assets/sounds/salacia.ogg")),
     ];
     let l: serde_json::Map<String, Value> = leagues.iter().map(|(k, b)| (k.to_string(), json!(data("image/webp", b)))).collect();
     let s: serde_json::Map<String, Value> = sounds.iter().map(|(k, b)| (k.to_string(), json!(data("audio/ogg", b)))).collect();
@@ -121,7 +125,9 @@ pub fn create(
         use wry::WebViewBuilderExtUnix;
         builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
     };
-    Ok(Overlay { kind, window, webview, visible: false })
+    let o = Overlay { kind, window, webview, visible: false };
+    o.load_custom_sounds();
+    Ok(o)
 }
 
 impl Overlay {
@@ -162,6 +168,14 @@ impl Overlay {
         let o = json!({"side": s.scan_side, "scale": s.scale, "seconds": s.seconds.max(6)});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
         self.show(s);
+    }
+
+    /// Hands the player's own sound files (if any) to the overlay page.
+    pub fn load_custom_sounds(&self) {
+        for which in ["up", "down"] {
+            let data = crate::settings::custom_sound(which).unwrap_or_default();
+            let _ = self.webview.evaluate_script(&format!("window.fd && fd.setCustom({}, {})", json!(which), json!(data)));
+        }
     }
 
     pub fn play(&self, sound: &str, volume: u32) {

@@ -91,7 +91,11 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
       if (/^bottom/.test(wrap.className)) wrap.appendChild(box); else wrap.insertBefore(box, wrap.firstChild);
       while (wrap.children.length > 3) wrap.removeChild(/^bottom/.test(wrap.className) ? wrap.firstChild : wrap.lastChild), live--;
       live++;
-      if (o.sound && t.sound) play(t.sound === "down" ? o.down : o.up, (o.volume == null ? 60 : o.volume) / 100);
+      if (o.sound && t.sound) {
+        var key = t.sound === "down" ? o.down : o.up;
+        if (key === "custom") key = t.sound === "down" ? "custom_down" : "custom_up";
+        play(key, (o.volume == null ? 60 : o.volume) / 100);
+      }
       setTimeout(function () {
         box.classList.add("out");
         setTimeout(function () { if (box.parentNode) { box.parentNode.removeChild(box); live--; } idle(); }, 380);
@@ -117,7 +121,8 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
       clearTimeout(pTimer);
       pTimer = setTimeout(function () { panel.classList.remove("show"); idle(); }, Math.max(3, o.seconds || 7) * 1000);
     },
-    sound: function (name, vol) { play(name, vol / 100); }
+    sound: function (name, vol) { play(name, vol / 100); },
+    setCustom: function (which, url) { if (url && /^data:audio\//.test(url)) S["custom_" + which] = url; else delete S["custom_" + which]; }
   };
 })();
 </script></body></html>
