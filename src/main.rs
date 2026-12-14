@@ -16,6 +16,7 @@ mod net;
 mod overlay;
 mod scan;
 mod settings;
+mod stream;
 mod system;
 mod update;
 mod watch;
@@ -37,7 +38,7 @@ use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 pub const SITE_LIVE: &str = "https://thefinals-data.pages.dev";
 
 /// The site the app shows. Test builds (debug) can point at a local copy with FD_SITE=http://127.0.0.1:8000.
-fn site() -> String {
+pub(crate) fn site() -> String {
     #[cfg(debug_assertions)]
     if let Ok(s) = std::env::var("FD_SITE") {
         return s.trim_end_matches('/').to_string();
@@ -214,6 +215,7 @@ impl App {
             "updateMsg": self.update_msg,
             "scanNote": self.scan_note,
             "tray": self.tray.is_some(),
+            "streamPort": stream::PORT,
             "customUp": settings::custom_sound("up").is_some(),
             "customDown": settings::custom_sound("down").is_some(),
         })
@@ -376,6 +378,9 @@ impl App {
                 let _ = self.watch_tx.send(watch::Cmd::CheckNow);
             }
             "checkupdate" => self.check_update_now(),
+            "resetsession" => {
+                let _ = self.watch_tx.send(watch::Cmd::ResetSession);
+            }
             "game" => {
                 // the "Game settings" tab: THE FINALS' own menu settings file
                 let op = v["op"].as_str().unwrap_or("get");
@@ -516,12 +521,14 @@ fn main() {
     let s = Settings::load();
     let shared = Arc::new(Mutex::new(s.clone()));
     let cache: watch::RankedCache = Arc::new(Mutex::new(None));
+    let stream_state: watch::StreamShared = Arc::new(Mutex::new(json!({})));
+    stream::start(stream_state.clone(), shared.clone());
 
     // rank watcher
     let (watch_tx, watch_rx) = std::sync::mpsc::channel();
     {
         let p = proxy.clone();
-        let w = watch::Watcher::new(s.clone(), watch_rx, Box::new(move |o| { let _ = p.send_event(UserEvent::Watch(o)); }), cache.clone());
+        let w = watch::Watcher::new(s.clone(), watch_rx, Box::new(move |o| { let _ = p.send_event(UserEvent::Watch(o)); }), cache.clone(), stream_state.clone());
         std::thread::Builder::new().name("rank-watch".into()).spawn(move || w.run()).ok();
     }
     // scoreboard reader (sleeps unless it is switched on and the game runs)
@@ -585,7 +592,15 @@ fn main() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 app.tray = make_tray();
-                if let Some((ver, notes)) = update::take_notice() {
+                // "updated" pop-up: from the notes the old version left, or simply because the version changed
+                let last_file = settings::config_dir().join("last-version.txt");
+                let last = std::fs::read_to_string(&last_file).ok().map(|v| v.trim().to_string());
+                let _ = std::fs::create_dir_all(settings::config_dir());
+                let _ = std::fs::write(&last_file, update::VERSION);
+                let notice = update::take_notice().or_else(|| {
+                    last.filter(|l| update::is_newer(update::VERSION, l)).map(|_| (update::VERSION.to_string(), String::new()))
+                });
+                if let Some((ver, notes)) = notice {
                     if app.s.notify_update {
                         let mut lines = vec![];
                         if !notes.is_empty() {

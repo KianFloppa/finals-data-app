@@ -34,6 +34,22 @@ macro_rules! league {
     ($($n:literal),*) => { vec![$(($n, &include_bytes!(concat!("../assets/leagues/", $n, ".webp"))[..])),*] };
 }
 
+/// The built-in sound files (for the stream overlay's banner).
+pub fn sound_bytes(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "rhea" => include_bytes!("../assets/sounds/rhea.ogg"),
+        "carme" => include_bytes!("../assets/sounds/carme.ogg"),
+        "tethys" => include_bytes!("../assets/sounds/tethys.ogg"),
+        "europa" => include_bytes!("../assets/sounds/europa.ogg"),
+        "ariel" => include_bytes!("../assets/sounds/ariel.ogg"),
+        "ceres" => include_bytes!("../assets/sounds/ceres.ogg"),
+        "titan" => include_bytes!("../assets/sounds/titan.ogg"),
+        "iapetus" => include_bytes!("../assets/sounds/iapetus.ogg"),
+        "salacia" => include_bytes!("../assets/sounds/salacia.ogg"),
+        _ => return None,
+    })
+}
+
 pub fn html() -> String {
     let leagues = league!(
         "bronze-4", "bronze-3", "bronze-2", "bronze-1", "silver-4", "silver-3", "silver-2", "silver-1", "gold-4", "gold-3",

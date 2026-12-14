@@ -10,7 +10,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BASE: &str = "https://thefinals-data.pages.dev/app";
+pub const BASE_LIVE: &str = "https://thefinals-data.pages.dev/app";
+
+/// Where updates come from. Test builds (debug) can use FD_UPDATE=http://127.0.0.1:8765/app.
+fn base() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(b) = std::env::var("FD_UPDATE") {
+        return b.trim_end_matches('/').to_string();
+    }
+    BASE_LIVE.to_string()
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PlatformFile {
@@ -43,7 +52,7 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
 
 pub fn check() -> Result<Option<UpdateInfo>, String> {
     let t = crate::watch::now_s();
-    let text = crate::net::get_text(&format!("{BASE}/version.json?t={t}"))?;
+    let text = crate::net::get_text(&format!("{}/version.json?t={t}", base()))?;
     let info: UpdateInfo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok((is_newer(&info.version, VERSION) && info.mine().is_some()).then_some(info))
 }
@@ -67,7 +76,7 @@ pub fn install(info: &UpdateInfo, args: &[String]) -> Result<(), String> {
     if f.file.contains('/') || f.file.contains('\\') || f.file.contains("..") {
         return Err("bad file name in version.json".into());
     }
-    let data = crate::net::get_bytes(&format!("{BASE}/{}", f.file))?;
+    let data = crate::net::get_bytes(&format!("{}/{}", base(), f.file))?;
     if !sha_hex(&data).eq_ignore_ascii_case(f.sha256.trim()) {
         return Err("download check failed (hash mismatch), nothing was changed".into());
     }

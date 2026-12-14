@@ -41,6 +41,10 @@ pub struct Settings {
     pub muted: Vec<String>,
     /// Pop-up when an app update is ready, and one after it installed.
     pub notify_update: bool,
+    /// Pop-up as soon as THE FINALS is detected.
+    pub detect_toast: bool,
+    /// Stream overlay for OBS, served by the app on this computer only (127.0.0.1).
+    pub stream: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +73,8 @@ impl Default for Settings {
             paused: false,
             muted: vec![],
             notify_update: true,
+            detect_toast: true,
+            stream: true,
         }
     }
 }

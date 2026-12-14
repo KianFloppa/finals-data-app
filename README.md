@@ -23,6 +23,11 @@ Written in Rust.
   Undo, a lock so the game can't overwrite your values, and your own saved set to put back after a patch resets it. The
   game reads the file only when it starts; nothing touches the running game, and Engine.ini is never changed. Same editor
   as Floppa Boost (its `src/finals_settings.rs` is the original). Linux: found inside the Steam Proton prefix (app 2073850).
+- **Stream overlay for OBS:** the app serves the FINALS DATA site's own overlay on `http://127.0.0.1:47392/overlay/w/` (this
+  computer only): rank card, session numbers (since the app started, or "start a new session"), a rank-change banner with
+  your pop-up sound, a goal bar (next league, Ruby cut-off, or an RS goal) and a ticker through every mode. Build the link at
+  https://thefinals-data.pages.dev/overlay/ (the page works without the app too, then it reads the public API every 2 min).
+- **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
   restore it on the site, in another browser or in the app. No account.
@@ -65,6 +70,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Hook keyboard or mouse input (low-level hooks) | No |
 | Open a handle to the game process | No. It only checks the process list for `Discovery.exe` (THE FINALS), like a launcher does |
 | Send fake input | No |
+| Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
 
 The Tab key is read with `GetAsyncKeyState` (the same way push-to-talk keys work), only while lobby ranks is on and the
@@ -116,6 +122,7 @@ cargo test
 | `src/scan.rs` | lobby ranks: screenshot, text recognition, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update |
+| `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, the site's overlay files (cached), your sounds |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
 

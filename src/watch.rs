@@ -16,7 +16,12 @@ pub enum Cmd {
     Settings(Settings),
     CheckNow,
     ShowRank,
+    /// Start a new stream session: "this session" numbers count from now.
+    ResetSession,
 }
+
+/// Everything the stream overlay shows, kept up to date by the watcher (read by stream.rs).
+pub type StreamShared = Arc<Mutex<Value>>;
 
 /// What the watcher tells the app.
 pub enum Out {
@@ -83,6 +88,8 @@ struct Tracked {
     next: Instant,
     /// Board data arrived after the game closed (the last match is in).
     after_exit: bool,
+    /// Where this board stood when the stream session started (app start or "reset session").
+    sess: Option<Seen>,
 }
 
 /// One rank change, worked out from two readings of the same board. Pure, so it is unit tested.
@@ -158,15 +165,20 @@ pub struct Watcher {
     resolved: Option<String>,
     /// The typed name (without #1234) belongs to several players: the settings page asks to pick one.
     ambiguous: bool,
+    stream: StreamShared,
+    change_id: u64,
+    last_change: Value,
+    ruby_cut: Option<i64>,
 }
 
 impl Watcher {
-    pub fn new(s: Settings, rx: Receiver<Cmd>, out: Box<dyn Fn(Out) + Send>, cache: RankedCache) -> Self {
+    pub fn new(s: Settings, rx: Receiver<Cmd>, out: Box<dyn Fn(Out) + Send>, cache: RankedCache, stream: StreamShared) -> Self {
         let s_player_empty = { let e = s.player.trim().is_empty(); move || e };
         Watcher {
             s, rx, out, cache, boards: HashMap::new(), order: vec![], game: None, game_checked: None, exited: None,
             discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false,
             lookup_pending: !s_player_empty(), looking: false, resolved: None, ambiguous: false,
+            stream, change_id: 0, last_change: Value::Null, ruby_cut: None,
         }
     }
 
@@ -189,6 +201,12 @@ impl Watcher {
                     for t in self.boards.values_mut() {
                         t.next = Instant::now();
                     }
+                }
+                Ok(Cmd::ResetSession) => {
+                    for t in self.boards.values_mut() {
+                        t.sess = t.now.clone();
+                    }
+                    self.status();
                 }
                 Ok(Cmd::ShowRank) => {
                     // read the boards the player is on again first, so the numbers are the newest
@@ -232,6 +250,18 @@ impl Watcher {
                 (None, Some(_)) => {
                     self.exited = None;
                     self.hello_pending = self.s.hello;
+                    if self.s.detect_toast && self.s.overlay && !self.s.paused {
+                        let mut lines = vec![if self.s.player.is_empty() {
+                            "Type your Embark name in the app to get rank pop-ups".to_string()
+                        } else {
+                            format!("Watching {} for rank changes", self.s.player)
+                        }];
+                        if self.s.scanner {
+                            lines.push("Lobby ranks is on: hold Tab on the scoreboard".into());
+                        }
+                        (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"THE FINALS detected",
+                            "lines":lines,"league":"","sound":""})));
+                    }
                     for t in self.boards.values_mut() {
                         t.start = Some(t.now.clone());
                         t.after_exit = false;
@@ -364,6 +394,7 @@ impl Watcher {
             next: Instant::now(),
             after_exit: false,
             plat: Default::default(),
+            sess: None,
         });
         let fresh = b.updated != t.updated;
         let old = t.now.clone();
@@ -386,9 +417,24 @@ impl Watcher {
         } else {
             Instant::now() + Duration::from_secs(5 * 60)
         };
+        if t.sess.is_none() {
+            t.sess = new.clone();
+        }
         if fresh && !first_reading {
             if exited {
                 t.after_exit = true;
+            }
+            // the stream overlay shows every own change (and others' moves if the player wants those)
+            let ss = Settings { notify_gain: true, notify_drop: true, ..self.s.clone() };
+            if let Some(mut ev) = change_toast(
+                &ss, &t.info.label(), &t.unit, t.info.ranked(),
+                old.as_ref().map(|x| (x.rank, x.score, x.league)), new.as_ref().map(|x| (x.rank, x.score, x.league)),
+            ) {
+                self.change_id += 1;
+                ev["id"] = json!(self.change_id);
+                ev["board"] = json!(t.info.label());
+                ev["at"] = json!(now_s());
+                self.last_change = ev;
             }
             let label = t.info.label();
             let (unit, ranked) = (t.unit.clone(), t.info.ranked());
@@ -408,6 +454,8 @@ impl Watcher {
             t.start = Some(t.now.clone());
         }
         if b.info.ranked() {
+            // Ruby is the top 500 of ranked: the score of rank 500 is the cut-off
+            self.ruby_cut = b.rows.iter().find(|r| r.rank == 500).map(|r| r.score).or(self.ruby_cut);
             *self.cache.lock().unwrap() = Some(Arc::new(b));
         }
         self.status();
@@ -475,7 +523,32 @@ impl Watcher {
         self.status();
     }
 
+    fn publish_stream(&self) {
+        let boards: Vec<Value> = self
+            .order
+            .iter()
+            .filter_map(|k| self.boards.get(k))
+            .filter(|t| t.now.is_some())
+            .map(|t| {
+                let n = t.now.as_ref().unwrap();
+                let st = t.sess.as_ref().unwrap_or(n);
+                json!({"slug":t.info.slug,"label":t.info.label(),"ranked":t.info.ranked(),"unit":t.unit,"rank":n.rank,"score":n.score,
+                       "league":embark::league_name(n.league),"leagueSlug":league_slug(n.league),"startRank":st.rank,"startScore":st.score,
+                       "updated":t.updated/1000})
+            })
+            .collect();
+        *self.stream.lock().unwrap() = json!({
+            "player": self.boards.values().find(|t| !t.name.is_empty()).map(|t| t.name.clone()).unwrap_or(self.s.player.clone()),
+            "game": self.game.is_some(),
+            "boards": boards,
+            "change": self.last_change,
+            "rubyCut": self.ruby_cut,
+            "time": now_s(),
+        });
+    }
+
     fn status(&self) {
+        self.publish_stream();
         let boards: Vec<Value> = self
             .order
             .iter()
