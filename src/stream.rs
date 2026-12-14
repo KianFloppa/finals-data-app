@@ -36,7 +36,9 @@ const MAX_CLIENTS: usize = 8;
 /// The push channel: the newest events (numbered), how many sources listen, and the last rank data sent.
 struct Hub {
     seq: u64,
-    events: VecDeque<(u64, String)>,
+    /// the newest events with their number and time; kept even while no source listens, so a source that reconnects
+    /// (Last-Event-ID) gets what it missed in the last 15 s, like a "hide the panel" (1.0.21)
+    events: VecDeque<(u64, Instant, String)>,
     clients: usize,
     last_state: String,
     /// The pop-up sources in OBS and their size (width, height), so the Overlay page can check the setup.
@@ -49,19 +51,16 @@ fn hub() -> &'static (Mutex<Hub>, Condvar) {
     HUB.get_or_init(|| (Mutex::new(Hub { seq: 0, events: VecDeque::new(), clients: 0, last_state: String::new(), sources: vec![], next_id: 0 }), Condvar::new()))
 }
 
-/// Sends one event to every listening OBS source right now. Nothing is kept when nobody listens, and nothing old
-/// is ever replayed: a source that connects later only gets what happens after that.
+/// Sends one event to every listening OBS source right now. A source that connects new only gets what happens after
+/// that; one that reconnects gets what it missed in the last 15 s (its browser sends the last event number it saw).
 pub fn mirror(event: &str, data: &Value) {
     let (m, cv) = hub();
     let mut h = m.lock().unwrap();
-    if h.clients == 0 {
-        return;
-    }
     h.seq += 1;
     let id = h.seq;
     // serde_json never writes a raw line break, so one "data:" line is always enough
-    h.events.push_back((id, format!("event: {event}\ndata: {data}\n\n")));
-    while h.events.len() > 32 {
+    h.events.push_back((id, Instant::now(), format!("id: {id}\nevent: {event}\ndata: {data}\n\n")));
+    while h.events.len() > 32 || h.events.front().is_some_and(|e| e.1.elapsed() > Duration::from_secs(60)) {
         h.events.pop_front();
     }
     cv.notify_all();
@@ -161,6 +160,7 @@ fn handle(c: TcpStream, state: StreamShared, cache: Cache, settings: Arc<Mutex<S
     // read the headers (bounded); only the Host header matters
     let mut n = 0;
     let mut host = String::new();
+    let mut last_id: Option<u64> = None;
     loop {
         let mut h = String::new();
         if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" || n > 64 || h.len() > 4096 {
@@ -168,6 +168,9 @@ fn handle(c: TcpStream, state: StreamShared, cache: Cache, settings: Arc<Mutex<S
         }
         if h.len() > 5 && h[..5].eq_ignore_ascii_case("host:") {
             host = h[5..].trim().to_ascii_lowercase();
+        }
+        if h.len() > 14 && h[..14].eq_ignore_ascii_case("last-event-id:") {
+            last_id = h[14..].trim().parse().ok();
         }
         n += 1;
     }
@@ -190,7 +193,7 @@ fn handle(c: TcpStream, state: StreamShared, cache: Cache, settings: Arc<Mutex<S
     if path == "/events" {
         drop(r);
         let size = target.split_once('?').and_then(|(_, q)| size_param(q));
-        events(c, settings, size);
+        events(c, settings, size, last_id);
         return;
     }
     if path == "/popups" || path == "/popups/" {
@@ -273,7 +276,7 @@ fn closed(c: &TcpStream) -> bool {
 
 /// Server-sent events: keeps the connection open and writes each new event the moment it happens. Every 3 s it checks
 /// whether the source went away (and writes a comment line), which ends the thread.
-fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u32)>) {
+fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u32)>, last_id: Option<u64>) {
     let (m, cv) = hub();
     let (mut seen, id) = {
         let mut h = m.lock().unwrap();
@@ -288,7 +291,18 @@ fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u
         if let Some((w, hh)) = size {
             h.sources.push((id, w, hh));
         }
-        (h.seq, id)
+        // a reconnect: replay what came after the last event it saw, if that was in the last 15 s
+        let from = match last_id {
+            Some(l) if l <= h.seq => h
+                .events
+                .iter()
+                .filter(|e| e.0 > l && e.1.elapsed() < Duration::from_secs(15))
+                .map(|e| e.0 - 1)
+                .next()
+                .unwrap_or(h.seq),
+            _ => h.seq,
+        };
+        (from, id)
     };
     let _guard = Client(id);
     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
@@ -301,7 +315,7 @@ fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u
         let out: String = {
             let h = m.lock().unwrap();
             let (h, _) = cv.wait_timeout_while(h, Duration::from_secs(3), |h| h.seq == seen).unwrap();
-            let new: String = h.events.iter().filter(|(id, _)| *id > seen).map(|(_, e)| e.as_str()).collect();
+            let new: String = h.events.iter().filter(|e| e.0 > seen).map(|e| e.2.as_str()).collect();
             seen = h.seq;
             new
         };

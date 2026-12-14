@@ -160,9 +160,9 @@ pub fn create(
 }
 
 impl Overlay {
-    /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).
-    fn place(&self, s: &Settings) {
-        let Some(m) = self.window.primary_monitor().or_else(|| self.window.current_monitor()) else { return };
+    /// Where the window goes: (x, y, width, height) in screen pixels, plus the monitor's position, size and scale.
+    fn frame(&self, s: &Settings) -> Option<([f64; 4], [f64; 4], f64)> {
+        let m = self.window.primary_monitor().or_else(|| self.window.current_monitor())?;
         let sf = m.scale_factor();
         let (lw, lh) = logical_size(self.kind, s);
         let (w, h) = ((lw * sf).round(), (lh * sf).round());
@@ -197,6 +197,12 @@ impl Overlay {
                 (x, y)
             }
         };
+        Some(([x, y, w, h], [mx, my, mw, mh], sf))
+    }
+
+    /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).
+    fn place(&self, s: &Settings) {
+        let Some(([x, y, w, h], _, _)) = self.frame(s) else { return };
         self.window.set_inner_size(PhysicalSize::new(w, h));
         self.window.set_outer_position(PhysicalPosition::new(x, y));
         OWN_RECTS.lock().unwrap()[slot(self.kind)] = Some((x as i32, y as i32, w as i32, h as i32));
@@ -206,7 +212,7 @@ impl Overlay {
         let o = json!({"corner": s.corner, "scale": s.scale, "seconds": s.seconds, "volume": s.volume,
                        "sound": s.sound, "up": s.sound_up, "down": s.sound_down});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {o})"));
-        crate::stream::mirror("toast", &json!({"t": t, "o": o, "screen": self.screen()}));
+        crate::stream::mirror("toast", &json!({"t": t, "o": o, "screen": self.screen(s)}));
         self.show(s);
     }
 
@@ -215,17 +221,18 @@ impl Overlay {
     pub fn panel(&mut self, p: &Value, s: &Settings, hold: bool) {
         let o = json!({"pos": s.scan_pos, "look": s.scan_look, "scale": s.scan_scale, "seconds": s.seconds.max(6), "hold": hold});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
-        crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen()}));
+        crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen(s)}));
         self.show(s);
     }
 
-    /// Size of the screen the pop-ups show on, in the same pixels the page uses, so the OBS copy
-    /// (stream::popups_page) can draw them at the same size and place relative to the screen.
-    fn screen(&self) -> Value {
-        match self.window.primary_monitor().or_else(|| self.window.current_monitor()) {
-            Some(m) => {
-                let sf = m.scale_factor().max(0.5);
-                json!({"w": (m.size().width as f64 / sf).round(), "h": (m.size().height as f64 / sf).round()})
+    /// Size of the screen the pop-ups show on and where this window sits on it, in the same pixels the page uses
+    /// (logical), so the OBS copy (popups-bridge.js) draws the window at exactly the same place and size (1.0.21).
+    fn screen(&self, s: &Settings) -> Value {
+        match self.frame(s) {
+            Some(([x, y, w, h], [mx, my, mw, mh], sf)) => {
+                let sf = sf.max(0.5);
+                let r = |v: f64| (v / sf * 10.0).round() / 10.0;
+                json!({"w": r(mw), "h": r(mh), "win": {"x": r(x - mx), "y": r(y - my), "w": r(w), "h": r(h)}})
             }
             None => json!(null),
         }
@@ -263,6 +270,10 @@ impl Overlay {
     }
 
     pub fn hide(&mut self) {
+        // the OBS copy goes too (1.0.21): before, a window hidden at once (settings changed) stayed on stream
+        if self.visible {
+            crate::stream::mirror("hidewin", &json!({"kind": if self.kind == Kind::Panel { "panel" } else { "toast" }}));
+        }
         self.visible = false;
         OWN_RECTS.lock().unwrap()[slot(self.kind)] = None;
         if self.kind == Kind::Panel {
