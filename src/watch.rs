@@ -16,6 +16,8 @@ pub enum Cmd {
     Settings(Settings),
     CheckNow,
     ShowRank,
+    /// The hotkey: show the rank right away from what is known (reads the boards first only if nothing is known yet).
+    ShowRankNow,
     /// Start a new stream session: "this session" numbers count from now.
     ResetSession,
 }
@@ -202,6 +204,13 @@ impl Watcher {
                         t.next = Instant::now();
                     }
                 }
+                Ok(Cmd::ShowRankNow) => {
+                    if self.discovered.is_some() && self.tracked().len() > 0 {
+                        self.rank_toast("show");
+                    } else {
+                        self.show_pending = true;
+                    }
+                }
                 Ok(Cmd::ResetSession) => {
                     for t in self.boards.values_mut() {
                         t.sess = t.now.clone();
@@ -248,6 +257,7 @@ impl Watcher {
             let pid = crate::system::game_pid();
             match (self.game, pid) {
                 (None, Some(_)) => {
+                    crate::log::log("THE FINALS detected");
                     self.exited = None;
                     self.hello_pending = self.s.hello;
                     if self.s.detect_toast && self.s.overlay && !self.s.paused {
@@ -272,6 +282,7 @@ impl Watcher {
                     self.status();
                 }
                 (Some(_), None) => {
+                    crate::log::log("THE FINALS closed");
                     self.game = None;
                     self.exited = Some(Instant::now());
                     self.status();

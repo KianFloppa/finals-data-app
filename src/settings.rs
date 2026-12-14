@@ -45,6 +45,8 @@ pub struct Settings {
     pub detect_toast: bool,
     /// Stream overlay for OBS, served by the app on this computer only (127.0.0.1).
     pub stream: bool,
+    /// Ctrl+Shift+F9 shows your rank as a pop-up, also in game (a normal system hotkey, no keyboard hook).
+    pub hotkey: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             notify_update: true,
             detect_toast: true,
             stream: true,
+            hotkey: true,
         }
     }
 }

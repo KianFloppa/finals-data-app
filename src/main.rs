@@ -12,6 +12,7 @@
 
 mod embark;
 mod game_settings;
+mod log;
 mod net;
 mod overlay;
 mod scan;
@@ -59,6 +60,7 @@ pub enum UserEvent {
     SiteIpc(String),
     OverlayIdle(overlay::Kind),
     Tray(TrayIconEvent),
+    Hotkey,
     Menu(MenuEvent),
     Show,
     Update(Option<update::UpdateInfo>, bool),
@@ -100,6 +102,14 @@ struct App {
     announced: Option<String>,
     announce_later: bool,
     game_running: bool,
+    hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
+    hotkey_on: bool,
+}
+
+/// Ctrl+Shift+F9: show my rank (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook).
+fn rank_hotkey() -> global_hotkey::hotkey::HotKey {
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+    HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F9)
 }
 
 fn icon(size: u32) -> Option<Icon> {
@@ -241,6 +251,7 @@ impl App {
             t.pause.set_checked(new.paused);
         }
         self.s = new;
+        self.sync_hotkey();
         self.s.save();
         *self.shared.lock().unwrap() = self.s.clone();
         let _ = self.watch_tx.send(watch::Cmd::Settings(self.s.clone()));
@@ -254,6 +265,32 @@ impl App {
         self.push_state();
     }
 
+    fn sync_hotkey(&mut self) {
+        let want = self.s.hotkey;
+        if want == self.hotkey_on {
+            return;
+        }
+        if self.hotkeys.is_none() {
+            match global_hotkey::GlobalHotKeyManager::new() {
+                Ok(m) => self.hotkeys = Some(m),
+                Err(e) => {
+                    log::log(format!("hotkey not available: {e}"));
+                    return;
+                }
+            }
+        }
+        if let Some(m) = &self.hotkeys {
+            let r = if want { m.register(rank_hotkey()) } else { m.unregister(rank_hotkey()) };
+            match r {
+                Ok(()) => self.hotkey_on = want,
+                Err(e) => {
+                    log::log(format!("hotkey Ctrl+Shift+F9: {e}"));
+                    self.update_msg = "Ctrl+Shift+F9 is used by another program, so the rank hotkey is off.".into();
+                }
+            }
+        }
+    }
+
     fn ensure_overlay(&mut self, target: &EventLoopWindowTarget<UserEvent>, kind: overlay::Kind) {
         let slot = if kind == overlay::Kind::Toast { &self.toast } else { &self.panel };
         if slot.is_some() {
@@ -261,9 +298,11 @@ impl App {
         }
         match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone()) {
             Ok(o) => {
+                log::log(format!("overlay window ready ({kind:?})"));
                 if kind == overlay::Kind::Toast { self.toast = Some(o) } else { self.panel = Some(o) }
             }
             Err(e) => {
+                log::log(format!("overlay window failed: {e}"));
                 #[cfg(debug_assertions)]
                 eprintln!("overlay error: {e}");
                 self.update_msg = format!("The overlay could not start: {e}");
@@ -272,6 +311,7 @@ impl App {
     }
 
     fn toast(&mut self, target: &EventLoopWindowTarget<UserEvent>, t: &Value) {
+        log::log(format!("pop-up: {} {}", t["kicker"].as_str().unwrap_or(""), t["side"].as_str().unwrap_or("")));
         self.ensure_overlay(target, overlay::Kind::Toast);
         let s = self.s.clone();
         if let Some(o) = &mut self.toast {
@@ -540,7 +580,7 @@ fn main() {
             .spawn(move || scan::run(sh, c, Box::new(move |o| { let _ = p.send_event(UserEvent::Scan(o)); })))
             .ok();
     }
-    // updates: 20 s after start, then every 6 hours
+    // updates: 20 s after start, then every 30 minutes
     {
         let p = proxy.clone();
         std::thread::Builder::new()
@@ -553,7 +593,8 @@ fn main() {
                         let _ = p.send_event(UserEvent::Update(u, first));
                     }
                     first = false;
-                    std::thread::sleep(Duration::from_secs(6 * 3600));
+                    // version.json is tiny; every 30 minutes means a new version is noticed the same session
+                    std::thread::sleep(Duration::from_secs(30 * 60));
                 }
             })
             .ok();
@@ -585,13 +626,25 @@ fn main() {
         announced: None,
         announce_later: false,
         game_running: false,
+        hotkeys: None,
+        hotkey_on: false,
     };
 
     event_loop.run(move |event, target, cf| {
         *cf = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
+                log::log(format!("FINALS DATA {} started", update::VERSION));
                 app.tray = make_tray();
+                {
+                    let p = app.proxy.clone();
+                    global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
+                        if e.state == global_hotkey::HotKeyState::Pressed {
+                            let _ = p.send_event(UserEvent::Hotkey);
+                        }
+                    }));
+                }
+                app.sync_hotkey();
                 // "updated" pop-up: from the notes the old version left, or simply because the version changed
                 let last_file = settings::config_dir().join("last-version.txt");
                 let last = std::fs::read_to_string(&last_file).ok().map(|v| v.trim().to_string());
@@ -721,6 +774,10 @@ fn main() {
                     Err(e) => app.update_msg = format!("Could not check for updates: {e}"),
                 }
                 app.push_state();
+            }
+            Event::UserEvent(UserEvent::Hotkey) => {
+                log::log("hotkey Ctrl+Shift+F9");
+                let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
             }
             Event::UserEvent(UserEvent::Tray(e)) => {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
