@@ -1,6 +1,6 @@
 //! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held on the match
 //! scoreboard (1.0.11: only when the picture shows a real scoreboard, never in the menus),
-//! it takes ONE picture of the middle of the screen (at most every 10 seconds), reads the text in it
+//! it takes ONE picture of the middle of the screen (a new one at most every 4 seconds), reads the text in it
 //! (Windows' own text recognition; tesseract on Linux) and looks the names up in the ranked board the
 //! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
 //! itself, only the picture on the screen, like a screenshot tool.
@@ -127,10 +127,11 @@ fn disc_after(rest: &str) -> Option<String> {
 /// Plain words, team names ("THE BIG SPLASH"), money ("$20,000") and stats never count.
 pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
-    let add = |names: Vec<String>, d: String, out: &mut Vec<(String, String)>| {
+    // `numbers_ok`: a real "#" (or the "Ä" German reads) stood between, so a name of only numbers ("44#1622") counts too
+    let add = |names: Vec<String>, d: String, numbers_ok: bool, out: &mut Vec<(String, String)>| {
         for name in names {
             let n = norm(name.trim_end_matches(is_hash));
-            if n.chars().count() >= 2 && n.chars().any(|c| c.is_alphabetic()) && !out.contains(&(n.clone(), d.clone())) {
+            if n.chars().count() >= 2 && (numbers_ok || n.chars().any(|c| c.is_alphabetic())) && !out.contains(&(n.clone(), d.clone())) {
                 out.push((n, d.clone()));
             }
         }
@@ -151,7 +152,7 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
         for (j, w) in words.iter().enumerate() {
             // "NAME#1234" / "NAMEÄ1234" / "NAME$*0": the first "#"-like character after at least 2 name letters
             let chars: Vec<(usize, char)> = w.char_indices().collect();
-            if let Some(&(bi, _)) = chars.iter().skip(2).find(|(_, c)| is_hash(*c)) {
+            if let Some(&(bi, hc)) = chars.iter().skip(2).find(|(_, c)| is_hash(*c)) {
                 let name = &w[..bi];
                 if let Some(d) = disc_after(&w[bi..]) {
                     let mut names = vec![name.to_string()];
@@ -165,7 +166,7 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
                     if j >= 1 {
                         names.push(format!("{}{}", words[j - 1], name));
                     }
-                    add(names, d, &mut out);
+                    add(names, d, matches!(hc, '#' | 'Ä' | 'ä'), &mut out);
                     continue;
                 }
             }
@@ -173,7 +174,7 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
             if w.chars().next().is_some_and(is_hash) && j >= 1 {
                 if let Some(d) = disc_after(w) {
                     if w.chars().filter(|c| c.is_ascii_digit()).count() >= 1 {
-                        add(before(j), d, &mut out);
+                        add(before(j), d, w.starts_with(['#', 'Ä', 'ä']), &mut out);
                     }
                 }
                 continue;
@@ -182,7 +183,7 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
             let core = w.strip_prefix(['H', '*']).unwrap_or(w);
             if core.chars().count() == 4 && real_digits(core) >= 3 && j >= 1 && words[j - 1].chars().any(|c| c.is_alphabetic()) {
                 if let Some(d) = digits(core) {
-                    add(before(j), d, &mut out);
+                    add(before(j), d, false, &mut out);
                 }
                 continue;
             }
@@ -196,12 +197,27 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
                     if j >= 1 {
                         names.push(format!("{}{}", words[j - 1], name));
                     }
-                    add(names, d, &mut out);
+                    add(names, d, false, &mut out);
                 }
             }
         }
     }
     out
+}
+
+/// Scoreboard rows with stats but no Embark ID: names the reader skipped (it happens with short names next to the
+/// platform icons, like "NIX" or "44"). Pure, so it is unit tested.
+pub fn rows_without_id(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter(|l| {
+            let numbers = l
+                .split_whitespace()
+                .filter(|w| w.chars().any(|c| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || c == ','))
+                .count();
+            numbers >= 2 && embark_ids(std::slice::from_ref(*l)).is_empty()
+        })
+        .count()
 }
 
 /// Same name, or one misread letter in a name of 6 letters or more (same length: text recognition swaps letters,
@@ -483,14 +499,33 @@ pub fn lobby_panel(hits: &[BoardHits], chosen: &str, best: bool) -> Vec<Value> {
 /// background while the game runs and lobby ranks is on, so a Tab press never waits for the internet.
 type Store = Arc<Mutex<HashMap<String, (Instant, Arc<Board>)>>>;
 
-/// The mode boards worth showing in a lobby: this season's, without Ranked (separate) and Sponsor (not a mode).
+/// The mode boards worth showing in a lobby: this season's mode boards ("s12tdm", "s12bo" ...), without Ranked
+/// (separate), Sponsor (not a mode) and event boards with their own names like "orf" (Örf, 2026-12), whose points
+/// say nothing about the mode being played.
+pub fn is_mode_board(b: &embark::BoardInfo, season: u32) -> bool {
+    !b.ranked() && b.season == season && b.kind != 7 && !b.name.eq_ignore_ascii_case("Sponsor") && b.slug.starts_with(&format!("s{season}"))
+}
+
 fn mode_boards(ranked: &Board) -> Vec<embark::BoardInfo> {
-    ranked
-        .live
-        .iter()
-        .filter(|b| !b.ranked() && b.season == ranked.info.season && !b.name.eq_ignore_ascii_case("Sponsor"))
-        .cloned()
-        .collect()
+    ranked.live.iter().filter(|b| is_mode_board(b, ranked.info.season)).cloned().collect()
+}
+
+/// Auto: the board most players on this scoreboard are on (at least 2). Matchmaking puts players of one mode
+/// together, so that is the mode being played (a real TDM lobby, 2026-12-14: 5 on Team Deathmatch, 4 on Blast Off,
+/// 1 on Ranked). A tie goes to the mode of the player's own last rank change, then Ranked. Fewer than 2 anywhere:
+/// the last rank change, else Ranked. Pure, so it is unit tested.
+pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> String {
+    let most = hits.iter().map(|h| h.players.len()).max().unwrap_or(0);
+    if most < 2 {
+        return last.filter(|l| !l.is_empty()).unwrap_or("Ranked").to_string();
+    }
+    let tied: Vec<&BoardHits> = hits.iter().filter(|h| h.players.len() == most).collect();
+    tied.iter()
+        .find(|h| last.is_some_and(|l| h.label.eq_ignore_ascii_case(l)))
+        .or_else(|| tied.iter().find(|h| h.ranked))
+        .unwrap_or(&tied[0])
+        .label
+        .clone()
 }
 
 fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache) {
@@ -558,7 +593,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
     // this key press: crossed the threshold, the panel is showing, readings tried, the next try; the last result
     let (mut pressed, mut shown, mut tries, mut next_try) = (false, false, 0u32, Instant::now());
-    let mut last_panel: Option<(Instant, Value)> = None;
+    // the last panel of this match: when it was read (both clocks) and what it showed
+    let mut last_panel: Option<(Instant, std::time::SystemTime, Value)> = None;
     loop {
         let (on, me, lobby_board, lobby_best) = {
             let s = settings.lock().unwrap();
@@ -593,12 +629,17 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                 }
             }
         }
-        // the key went down: show the last reading of this match at once (a newer one follows)
+        // the key went down: show the last reading of this match at once (a newer one follows). Not once the match is
+        // over: the game saves DialogueHistory.sav when a match ends, so a panel older than that file belongs to a match
+        // that is gone (Tab in the menus after a match showed the old lobby, 2026-12-14)
         if held >= Duration::from_millis(100) && !pressed {
             pressed = true;
             tries = 0;
             next_try = Instant::now();
-            if let Some((t, v)) = &last_panel {
+            if last_panel.as_ref().is_some_and(|(_, at, _)| match_ended_since(*at)) {
+                last_panel = None;
+            }
+            if let Some((t, _, v)) = &last_panel {
                 if t.elapsed() < Duration::from_secs(90) {
                     out(ScanOut::Panel(v.clone()));
                     shown = true;
@@ -635,56 +676,57 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     out(ScanOut::Note(e))
                 }
                 (Some(b), Ok(lines)) => {
-                    // the last reading's text, only on this computer, replaced every time: shows exactly what was read
-                    let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
-                    let scan = match_lines(&lines, &b.rows, &me);
-                    // the same reading against every mode's board
-                    let mut hits = vec![BoardHits { label: "Ranked".into(), ranked: true, unit: b.unit.clone(), players: scan.players.clone() }];
-                    if scan.is_scoreboard() {
-                        let modes = mode_boards(&b);
-                        let st = store.lock().unwrap().clone();
-                        for m in modes {
-                            if let Some((_, mb)) = st.get(&m.slug) {
-                                let found = match_lines(&lines, &mb.rows, &me).players;
-                                hits.push(BoardHits { label: m.label(), ranked: false, unit: mb.unit.clone(), players: found });
+                    let mut lines = lines;
+                    let st = store.lock().unwrap().clone();
+                    let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
+                    let look = |lines: &[String]| reading(lines, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
+                    let mut found = look(&lines);
+                    let mut log_line = format!("{} rows, {}", lines.len(), found.log);
+                    // names the first reading skipped (stats without a name): look at the name column again, bigger
+                    let skipped = rows_without_id(&lines);
+                    if found.panel.is_some() && skipped > 0 {
+                        if let Some(p) = &found.panel {
+                            if pressed {
+                                out(ScanOut::Panel(p.clone()));
+                                shown = true;
                             }
                         }
-                    }
-                    // which mode: the setting, or (auto) the board of the player's own last rank change
-                    let chosen = match lobby_board.to_lowercase().as_str() {
-                        "auto" => stream.lock().unwrap()["change"]["board"].as_str().unwrap_or("Ranked").to_string(),
-                        "ranked" => "Ranked".to_string(),
-                        _ => lobby_board.clone(),
-                    };
-                    let players = lobby_panel(&hits, &chosen, lobby_best);
-                    crate::log::log(format!(
-                        "lobby ranks: {} rows, {} player IDs, own ID {}, {} ranked, {} on any board ({} boards), {} ms",
-                        lines.len(),
-                        scan.ids,
-                        if scan.me_seen { "seen" } else { "not seen" },
-                        scan.players.len(),
-                        players.len(),
-                        hits.len(),
-                        started.elapsed().as_millis()
-                    ));
-                    if scan.is_scoreboard() {
-                        let note = if lobby_best {
-                            format!("Read {} players. {chosen} rank, or their best other mode. Only top 10,000 players show up.", scan.ids)
-                        } else {
-                            format!("Read {} players. {chosen} rank only. Only top 10,000 players show up.", scan.ids)
-                        };
-                        let panel = json!({"players": players, "read": scan.ids, "note": note,
-                            "title": format!("LOBBY: {}", chosen.to_uppercase()), "chosen": chosen,
-                            "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })});
-                        tries = 5; // done for this press
-                        if pressed {
-                            out(ScanOut::Panel(panel.clone()));
-                            shown = true;
+                        let t = Instant::now();
+                        match read_names_closer() {
+                            Ok(more) if !more.is_empty() => {
+                                let before = found.ids;
+                                lines.push("--- the name column again, bigger ---".into());
+                                lines.extend(more);
+                                found = look(&lines);
+                                log_line += &format!("; {skipped} rows without a name, second look: {} more IDs ({} ms)", found.ids.saturating_sub(before), t.elapsed().as_millis());
+                            }
+                            Ok(_) => {}
+                            Err(e) => log_line += &format!("; second look failed: {e}"),
                         }
-                        last_panel = Some((Instant::now(), panel));
-                    } else {
-                        // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held
-                        crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", scan.ids));
+                    }
+                    // the last reading's text, only on this computer, replaced every time: shows exactly what was read
+                    let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
+                    crate::log::log(format!("lobby ranks: {log_line}, {} ms", started.elapsed().as_millis()));
+                    match found.panel {
+                        Some(panel) => {
+                            tries = 5; // done for this press
+                            if pressed {
+                                out(ScanOut::Panel(panel.clone()));
+                                shown = true;
+                            }
+                            last_panel = Some((Instant::now(), std::time::SystemTime::now(), panel));
+                        }
+                        // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held.
+                        // Two readings without a scoreboard while the last panel shows: not in a match, so it goes.
+                        None => {
+                            crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", found.ids));
+                            if tries >= 2 && shown {
+                                shown = false;
+                                last_panel = None;
+                                out(ScanOut::PanelHide);
+                                crate::log::log("lobby ranks: not in a match, the last panel is hidden");
+                            }
+                        }
                     }
                 }
             }
@@ -693,28 +735,76 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     }
 }
 
+/// The match the last panel came from is over: the game saved DialogueHistory.sav after it was read (the game writes
+/// that file when a match ends; seen at every match end in the logs of 2026-12-14). Only the file's date is read.
+fn match_ended_since(at: std::time::SystemTime) -> bool {
+    crate::signals::save_dir()
+        .and_then(|d| std::fs::metadata(d.join("DialogueHistory.sav")).ok())
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|m| m > at)
+}
+
+/// What one reading of the screen gives: the panel (only on a real match scoreboard), the IDs read, a log line.
+struct Reading {
+    panel: Option<Value>,
+    ids: usize,
+    log: String,
+}
+
+/// Matches the text read from the screen with Ranked and every mode board, and builds the panel.
+fn reading(lines: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+    let scan = match_lines(lines, &b.rows, me);
+    let mut hits = vec![BoardHits { label: "Ranked".into(), ranked: true, unit: b.unit.clone(), players: scan.players.clone() }];
+    if scan.is_scoreboard() {
+        for m in mode_boards(b) {
+            if let Some((_, mb)) = st.get(&m.slug) {
+                let found = match_lines(lines, &mb.rows, me).players;
+                hits.push(BoardHits { label: m.label(), ranked: false, unit: mb.unit.clone(), players: found });
+            }
+        }
+    }
+    // which mode: the setting, or (auto) the board most players here are on
+    let auto = lobby_board.eq_ignore_ascii_case("auto");
+    let chosen = match lobby_board.to_lowercase().as_str() {
+        "auto" => auto_board(&hits, last_change),
+        "ranked" => "Ranked".to_string(),
+        _ => lobby_board.to_string(),
+    };
+    let players = lobby_panel(&hits, &chosen, lobby_best);
+    let log = format!(
+        "{} player IDs, own ID {}, {} ranked, {} on any board ({} boards), mode {chosen}{}",
+        scan.ids,
+        if scan.me_seen { "seen" } else { "not seen" },
+        scan.players.len(),
+        players.len(),
+        hits.len(),
+        if auto { " (auto)" } else { "" }
+    );
+    let panel = scan.is_scoreboard().then(|| {
+        let how = if auto { format!("{chosen}, the mode most of them are on") } else { chosen.clone() };
+        let note = if lobby_best {
+            format!("Read {} players. {how}, or their best other mode. Only top 10,000 players show up.", scan.ids)
+        } else {
+            format!("Read {} players. {how} only. Only top 10,000 players show up.", scan.ids)
+        };
+        json!({"players": players, "read": scan.ids, "note": note,
+            "title": format!("LOBBY: {}", chosen.to_uppercase()), "chosen": chosen,
+            "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })})
+    });
+    Reading { panel, ids: scan.ids, log }
+}
+
 /// The part of the screen the scoreboard is in: the middle, without the outer edges.
 fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
     let (x0, y0) = (w / 10, h / 20);
     (x0, y0, w - 2 * x0, h - 2 * y0)
 }
 
+/// A picture of part of the screen (BGRA, 4 bytes per pixel), with the app's own windows blanked out.
 #[cfg(windows)]
-fn read_screen() -> Result<Vec<String>, String> {
-    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
-    use windows::Security::Cryptography::CryptographicBuffer;
+fn grab(x0: i32, y0: i32, cw: i32, ch: i32) -> Result<Vec<u8>, String> {
     use windows::Win32::Graphics::Gdi::*;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-
     unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let (x0, y0, cw, ch) = crop(sw, sh);
-        if cw <= 0 || ch <= 0 {
-            return Err("No screen found".into());
-        }
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, cw, ch);
@@ -742,48 +832,126 @@ fn read_screen() -> Result<Vec<String>, String> {
             return Err("Could not take a picture of the screen".into());
         }
         mask_own_windows(&mut px, cw, ch, x0, y0);
-        if px.chunks_exact(4).step_by(97).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8) {
-            return Err("The screen picture was black. Set THE FINALS to Windowed Fullscreen".into());
+        Ok(px)
+    }
+}
+
+#[cfg(windows)]
+fn screen_size() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// Windows' own text recognition on a BGRA picture: every word with its place, put back together into rows.
+#[cfg(windows)]
+fn ocr(mut px: Vec<u8>, mut w: usize, mut h: usize) -> Result<Vec<String>, String> {
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    // Windows' text recognition takes pictures up to OcrEngine::MaxImageDimension (about 2,600 px)
+    let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
+    while w > max || h > max {
+        px = half(&px, w, h);
+        w /= 2;
+        h /= 2;
+    }
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    let buf = CryptographicBuffer::CreateFromByteArray(&px).map_err(|e| e.to_string())?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32).map_err(|e| e.to_string())?;
+    // English recognition reads the game's "#" best; German reads it as "Ä" (handled too). Use English when installed.
+    let english = ["en-US", "en-GB"].iter().find_map(|tag| {
+        let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(*tag)).ok()?;
+        OcrEngine::IsLanguageSupported(&lang).ok().filter(|ok| *ok)?;
+        OcrEngine::TryCreateFromLanguage(&lang).ok()
+    });
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let engine = match english {
+        Some(e) => e,
+        None => {
+            SAID.call_once(|| {
+                crate::log::log("lobby ranks: English text recognition is not installed, using the Windows language (reads # as other letters)")
+            });
+            OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "Windows text recognition is not installed for your language".to_string())?
         }
-        let (mut w, mut h) = (cw as usize, ch as usize);
-        // Windows' text recognition takes pictures up to OcrEngine::MaxImageDimension (about 2,600 px)
-        let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
-        while w > max || h > max {
-            px = half(&px, w, h);
-            w /= 2;
-            h /= 2;
-        }
-        for p in px.chunks_exact_mut(4) {
-            p[3] = 255;
-        }
-        let buf = CryptographicBuffer::CreateFromByteArray(&px).map_err(|e| e.to_string())?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32)
-            .map_err(|e| e.to_string())?;
-        // English recognition reads the game's "#" best; German reads it as "Ä" (handled too). Use English when installed.
-        let english = ["en-US", "en-GB"].iter().find_map(|tag| {
-            let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(*tag)).ok()?;
-            OcrEngine::IsLanguageSupported(&lang).ok().filter(|ok| *ok)?;
-            OcrEngine::TryCreateFromLanguage(&lang).ok()
-        });
-        let engine = match english {
-            Some(e) => e,
-            None => OcrEngine::TryCreateFromUserProfileLanguages()
-                .map_err(|_| "Windows text recognition is not installed for your language".to_string())?,
-        };
-        let result = engine.RecognizeAsync(&bitmap).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
-        // every word with its place on the screen, then the rows put back together (see rows_from_words)
-        let mut words = vec![];
-        for line in result.Lines().map_err(|e| e.to_string())? {
-            if let Ok(ws) = line.Words() {
-                for w in ws {
-                    if let (Ok(t), Ok(r)) = (w.Text(), w.BoundingRect()) {
-                        words.push((r.X, r.Y, r.Width, r.Height, t.to_string()));
-                    }
+    };
+    let result = engine.RecognizeAsync(&bitmap).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
+    // every word with its place on the screen, then the rows put back together (see rows_from_words)
+    let mut words = vec![];
+    for line in result.Lines().map_err(|e| e.to_string())? {
+        if let Ok(ws) = line.Words() {
+            for w in ws {
+                if let (Ok(t), Ok(r)) = (w.Text(), w.BoundingRect()) {
+                    words.push((r.X, r.Y, r.Width, r.Height, t.to_string()));
                 }
             }
         }
-        Ok(rows_from_words(&words))
     }
+    Ok(rows_from_words(&words))
+}
+
+#[cfg(windows)]
+fn read_screen() -> Result<Vec<String>, String> {
+    let (sw, sh) = screen_size();
+    let (x0, y0, cw, ch) = crop(sw, sh);
+    if cw <= 0 || ch <= 0 {
+        return Err("No screen found".into());
+    }
+    let px = grab(x0, y0, cw, ch)?;
+    if px.chunks_exact(4).step_by(97).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8) {
+        return Err("The screen picture was black. Set THE FINALS to Windowed Fullscreen".into());
+    }
+    ocr(px, cw as usize, ch as usize)
+}
+
+/// A second look at the name column only (the left part of the scoreboard), twice as big. Short names next to the
+/// platform icons ("NIX", "44", "RUDI") are sometimes skipped when the whole scoreboard is read at once.
+#[cfg(windows)]
+fn read_names_closer() -> Result<Vec<String>, String> {
+    let (sw, sh) = screen_size();
+    let (x0, y0, cw, ch) = crop(sw, sh);
+    let nw = cw * 45 / 100;
+    if nw <= 0 || ch <= 0 {
+        return Ok(vec![]);
+    }
+    let px = grab(x0, y0, nw, ch)?;
+    let max = windows::Media::Ocr::OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;
+    if nw * 2 <= max && ch * 2 <= max {
+        ocr(double(&px, nw as usize, ch as usize), nw as usize * 2, ch as usize * 2)
+    } else {
+        ocr(px, nw as usize, ch as usize)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_names_closer() -> Result<Vec<String>, String> {
+    // tesseract already reads every word on its own (--psm 11)
+    Ok(vec![])
+}
+
+/// Doubles a BGRA picture (in-between pixels are the average of their neighbours), so small text reads better.
+#[allow(dead_code)]
+fn double(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (nw, nh) = (w * 2, h * 2);
+    let mut out = vec![0u8; nw * nh * 4];
+    let at = |x: usize, y: usize, c: usize| px[(y.min(h - 1) * w + x.min(w - 1)) * 4 + c] as u32;
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..4 {
+                let (a, b, d, e) = (at(x, y, c), at(x + 1, y, c), at(x, y + 1, c), at(x + 1, y + 1, c));
+                out[((2 * y) * nw + 2 * x) * 4 + c] = a as u8;
+                out[((2 * y) * nw + 2 * x + 1) * 4 + c] = ((a + b) / 2) as u8;
+                out[((2 * y + 1) * nw + 2 * x) * 4 + c] = ((a + d) / 2) as u8;
+                out[((2 * y + 1) * nw + 2 * x + 1) * 4 + c] = ((a + b + d + e) / 4) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Halves a BGRA picture (average of 2x2 pixels).
@@ -966,6 +1134,74 @@ mod tests {
         // only the chosen mode
         assert_eq!(lobby_panel(&hits, "Team Deathmatch", false).len(), 2);
         assert_eq!(lobby_panel(&hits, "Ranked", false).len(), 2);
+    }
+
+    #[test]
+    fn the_lobby_from_2026_12_14() {
+        // the real TDM lobby: the reader skipped RUDI, NIX and 44 the first time; "44" is a name of only numbers
+        let first: Vec<String> = [
+            "BOARD COMBAT SUPPORT OBJECTIVE", "FLOPP TTVKlANFLOPPAYTÄ3972 15 17 10,584 85", "10 11 13 7,025 788", "MANUL #0879 9 11 10 13 7,599 2,744",
+            "WANTEDÄ9067 9 12 15 10,134 210", "AWPEXX#4012 9 4,096", "16 10 15 9,589 629", "PLEZ NALPEX$*O 9 11 19 15 9,784 35", "12 13 8,475 447",
+            "LOVEDOUBLECASW*06 9 17 13 8,745", "ANIE ACINONÄ83 9 15 14 11 10,235 3,865",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(rows_without_id(&first), 3);
+        let again: Vec<String> = ["M RUDI#3659", "M NIX#6852", "JPOP 44#1622"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(rows_without_id(&again), 0);
+        let ids = embark_ids(&again);
+        assert!(ids.contains(&("44".into(), "1622".into())), "{ids:?}");
+        // numbers alone are never a name: stats, money, "10 1234"
+        assert!(embark_ids(&["10 11 13 7,025 788".to_string(), "$10,000".to_string(), "12 1622".to_string()]).is_empty());
+        let rows = vec![row(9282, "Rudi#3659", "", 16), row(624, "Nix#6852", "", 0), row(8560, "44#1277", "", 0), row(3000, "44#1622", "", 0)];
+        let mut all = first.clone();
+        all.extend(again);
+        let scan = match_lines(&all, &rows, "TTVKianFloppaYT#3972");
+        let names: Vec<&str> = scan.players.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["Nix#6852", "44#1622", "Rudi#3659"]);
+    }
+
+    #[test]
+    fn auto_takes_the_mode_most_players_are_on() {
+        let p = |name: &str| json!({"name": name, "rank": 1, "score": 1, "club": "", "me": false, "league": "", "leagueName": ""});
+        let hits = |r: usize, t: usize, b: usize| {
+            vec![
+                BoardHits { label: "Ranked".into(), ranked: true, unit: "RS".into(), players: (0..r).map(|i| p(&format!("R{i}"))).collect() },
+                BoardHits { label: "Team Deathmatch".into(), ranked: false, unit: "points".into(), players: (0..t).map(|i| p(&format!("T{i}"))).collect() },
+                BoardHits { label: "Blast Off".into(), ranked: false, unit: "points".into(), players: (0..b).map(|i| p(&format!("B{i}"))).collect() },
+            ]
+        };
+        // the lobby of 2026-12-14: 5 on TDM, 4 on Blast Off, 1 on Ranked
+        assert_eq!(auto_board(&hits(1, 5, 4), None), "Team Deathmatch");
+        assert_eq!(auto_board(&hits(1, 5, 4), Some("Ranked")), "Team Deathmatch");
+        // a tie: the player's own last mode, then Ranked
+        assert_eq!(auto_board(&hits(3, 3, 3), Some("Blast Off")), "Blast Off");
+        assert_eq!(auto_board(&hits(3, 3, 1), None), "Ranked");
+        // too few to tell
+        assert_eq!(auto_board(&hits(1, 1, 0), Some("Team Deathmatch")), "Team Deathmatch");
+        assert_eq!(auto_board(&hits(0, 1, 0), None), "Ranked");
+    }
+
+    #[test]
+    fn event_boards_are_not_modes() {
+        let b = |slug: &str, name: &str, kind: u32| embark::BoardInfo { slug: slug.into(), name: name.into(), kind, season: 12 };
+        assert!(is_mode_board(&b("s12tdm", "Team Deathmatch", 14), 12));
+        assert!(is_mode_board(&b("s12bo", "Blast Off", 15), 12));
+        assert!(!is_mode_board(&b("orf", "Örf", 6), 12));
+        assert!(!is_mode_board(&b("s12s", "Sponsor", 7), 12));
+        assert!(!is_mode_board(&b("s12", "Season 12", 1), 12));
+        assert!(!is_mode_board(&b("s11tdm", "Team Deathmatch", 14), 12));
+    }
+
+    #[test]
+    fn doubling_keeps_the_picture() {
+        let px = vec![0u8, 0, 0, 255, 200, 200, 200, 255];
+        let d = double(&px, 2, 1);
+        assert_eq!(d.len(), 4 * 2 * 4);
+        assert_eq!(&d[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&d[4..8], &[100, 100, 100, 255]);
+        assert_eq!(&d[8..12], &[200, 200, 200, 255]);
     }
 
     #[test]
