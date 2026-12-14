@@ -43,6 +43,9 @@ Written in Rust.
   which players in your lobby are in the ranked top 10,000, with league and rank. Only whole Embark IDs (name and
   #1234) count, only on a real match scoreboard; the key comes from the game's own key bindings file (Tab if unchanged,
   Windows). Every reading is written to the log, and a problem shows as a pop-up. It works while pop-ups are paused.
+  Text recognition returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back
+  together by their position on the screen. The last reading's text stays in `lobby-ranks-last.txt` next to the log
+  (this computer only, replaced on every reading) so a misread can be checked.
 - **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
   Only one copy runs at a time.
 - **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and

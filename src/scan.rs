@@ -62,25 +62,100 @@ fn digits(s: &str) -> Option<String> {
     (d.len() == 4 && d.chars().all(|c| c.is_ascii_digit())).then_some(d)
 }
 
-/// The Embark IDs ("NAME#1234") in the text read from the screen, as (folded name, discriminator).
-/// The scoreboard always shows the #1234 part (greyed), so plain words, team names ("THE BIG SPLASH") and menu
-/// text never count.
+/// Puts the scoreboard's rows back together. Text recognition hands back pieces (often one per cell, and the greyed
+/// "#1234" apart from the name); each piece comes with its place on the screen. Pieces at the same height are one
+/// row, read left to right. Input: (x, y, width, height, text).
+pub fn rows_from_words(words: &[(f32, f32, f32, f32, String)]) -> Vec<String> {
+    let mut ws: Vec<&(f32, f32, f32, f32, String)> = words.iter().filter(|w| !w.4.trim().is_empty() && w.3 > 0.0).collect();
+    ws.sort_by(|a, b| (a.1 + a.3 / 2.0).total_cmp(&(b.1 + b.3 / 2.0)));
+    let mut rows: Vec<(f32, f32, Vec<&(f32, f32, f32, f32, String)>)> = vec![]; // (center, height, pieces)
+    for w in ws {
+        let c = w.1 + w.3 / 2.0;
+        match rows.last_mut() {
+            Some((rc, rh, pieces)) if (c - *rc).abs() <= 0.5 * rh.max(w.3) => {
+                pieces.push(w);
+                *rc = pieces.iter().map(|p| p.1 + p.3 / 2.0).sum::<f32>() / pieces.len() as f32;
+                *rh = rh.max(w.3);
+            }
+            _ => rows.push((c, w.3, vec![w])),
+        }
+    }
+    rows.into_iter()
+        .map(|(_, _, mut pieces)| {
+            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pieces.iter().map(|p| p.4.trim()).collect::<Vec<_>>().join(" ")
+        })
+        .collect()
+}
+
+/// Real digits in a word (the #1234 part must be mostly real digits, so a word like "BOSS" is never a number).
+fn real_digits(s: &str) -> usize {
+    s.chars().filter(|c| c.is_ascii_digit()).count()
+}
+
+/// The Embark IDs ("NAME#1234") in the text read from the screen, as (folded name, discriminator). A name may come
+/// with more than one guess (when the reader split it in two); the #1234 is what makes it an ID. Accepted forms:
+/// "NAME#1234", "NAME #1234", "NAME 1234" (the greyed "#" not read) and "NAME1234" (glued). Plain words, team names
+/// ("THE BIG SPLASH") and stats never count.
 pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
+    let add = |names: Vec<String>, d: String, out: &mut Vec<(String, String)>| {
+        for name in names {
+            let n = norm(name.trim_end_matches(['#', '*']));
+            if n.chars().count() >= 2 && n.chars().any(|c| c.is_alphabetic()) && !out.contains(&(n.clone(), d.clone())) {
+                out.push((n, d.clone()));
+            }
+        }
+    };
     for line in lines {
         let clean = strip_tags(line);
         let words: Vec<&str> = clean.split_whitespace().collect();
+        // the name before position j: the word itself, and the two words before it joined (a split name)
+        let before = |j: usize| -> Vec<String> {
+            let mut v = vec![];
+            if j >= 1 {
+                v.push(words[j - 1].to_string());
+            }
+            if j >= 2 {
+                v.push(format!("{}{}", words[j - 2], words[j - 1]));
+            }
+            v
+        };
         for (j, w) in words.iter().enumerate() {
-            // "NAME#1234", or "NAME #1234" when the reader puts a space before the greyed part
-            let (name, tail) = match w.find('#') {
-                Some(0) if j > 0 => (words[j - 1].to_string(), w[1..].to_string()),
-                Some(i) if i > 0 => (w[..i].to_string(), w[i + 1..].to_string()),
-                _ => continue,
-            };
-            let Some(d) = digits(tail.get(..4).unwrap_or(&tail)) else { continue };
-            let n = norm(name.trim_end_matches('#'));
-            if n.chars().count() >= 2 && !out.contains(&(n.clone(), d.clone())) {
-                out.push((n, d));
+            if let Some(i) = w.find('#') {
+                let tail = &w[i + 1..];
+                let Some(d) = digits(tail.get(..4).unwrap_or(tail)) else { continue };
+                if i > 0 {
+                    let mut names = vec![w[..i].to_string()];
+                    if j >= 1 {
+                        names.push(format!("{}{}", words[j - 1], &w[..i]));
+                    }
+                    add(names, d, &mut out);
+                } else {
+                    add(before(j), d, &mut out);
+                }
+                continue;
+            }
+            // "1234" or "H1234" right after a name: the greyed "#" was not read
+            let core = w.strip_prefix(['H', '*']).unwrap_or(w);
+            if core.chars().count() == 4 && real_digits(core) >= 3 && j >= 1 && words[j - 1].chars().any(|c| c.is_alphabetic()) {
+                if let Some(d) = digits(core) {
+                    add(before(j), d, &mut out);
+                }
+                continue;
+            }
+            // "NAME1234": glued, the last 4 are digits and letters come before them
+            let chars: Vec<char> = w.chars().collect();
+            if chars.len() >= 6 && chars[chars.len() - 4..].iter().all(|c| c.is_ascii_digit()) {
+                let name: String = chars[..chars.len() - 4].iter().collect();
+                if name.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
+                    let d: String = chars[chars.len() - 4..].iter().collect();
+                    let mut names = vec![name.clone()];
+                    if j >= 1 {
+                        names.push(format!("{}{}", words[j - 1], name));
+                    }
+                    add(names, d, &mut out);
+                }
             }
         }
     }
@@ -167,7 +242,10 @@ pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
         ));
     }
     out.sort_by_key(|(rank, _)| *rank);
-    Scan { players: out.into_iter().map(|(_, v)| v).take(12).collect(), ids: ids.len(), me_seen }
+    let mut discs: Vec<&String> = ids.iter().map(|(_, d)| d).collect();
+    discs.sort();
+    discs.dedup();
+    Scan { players: out.into_iter().map(|(_, v)| v).take(12).collect(), ids: discs.len(), me_seen }
 }
 
 /// The scoreboard key from THE FINALS' own key bindings file (SaveGames\EmbarkSaveGameClientKeyBindings.sav). The
@@ -343,9 +421,11 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
                     out(ScanOut::Note(e))
                 }
                 (Some(b), Ok(lines)) => {
+                    // the last reading's text, only on this computer, replaced every time: shows exactly what was read
+                    let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
                     let scan = match_lines(&lines, &b.rows, &me);
                     crate::log::log(format!(
-                        "lobby ranks: {} text lines, {} player IDs, own ID {}, {} ranked, {} ms",
+                        "lobby ranks: {} rows, {} player IDs, own ID {}, {} ranked, {} ms",
                         lines.len(),
                         scan.ids,
                         if scan.me_seen { "seen" } else { "not seen" },
@@ -438,13 +518,18 @@ fn read_screen() -> Result<Vec<String>, String> {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()
             .map_err(|_| "Windows text recognition is not installed for your language".to_string())?;
         let result = engine.RecognizeAsync(&bitmap).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
-        let mut out = vec![];
+        // every word with its place on the screen, then the rows put back together (see rows_from_words)
+        let mut words = vec![];
         for line in result.Lines().map_err(|e| e.to_string())? {
-            if let Ok(t) = line.Text() {
-                out.push(t.to_string());
+            if let Ok(ws) = line.Words() {
+                for w in ws {
+                    if let (Ok(t), Ok(r)) = (w.Text(), w.BoundingRect()) {
+                        words.push((r.X, r.Y, r.Width, r.Height, t.to_string()));
+                    }
+                }
             }
         }
-        Ok(out)
+        Ok(rows_from_words(&words))
     }
 }
 
@@ -487,10 +572,23 @@ fn read_screen() -> Result<Vec<String>, String> {
     }
     let path = std::env::temp_dir().join(format!("finals-data-scan-{}.ppm", std::process::id()));
     std::fs::write(&path, ppm).map_err(|e| e.to_string())?;
-    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11"]).output();
+    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "tsv"]).output();
     let _ = std::fs::remove_file(&path);
     let o = res.map_err(|_| "Install tesseract (tesseract-ocr) for the scoreboard reader on Linux".to_string())?;
-    Ok(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    // tsv: level page block par line word left top width height conf text
+    let words: Vec<(f32, f32, f32, f32, String)> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 12 || f[0] != "5" {
+                return None;
+            }
+            let n = |i: usize| f[i].parse::<f32>().ok();
+            Some((n(6)?, n(7)?, n(8)?, n(9)?, f[11].to_string()))
+        })
+        .collect();
+    Ok(rows_from_words(&words))
 }
 
 #[cfg(test)]
@@ -536,6 +634,32 @@ mod tests {
         assert_eq!(scan.players[1]["me"], true);
         assert_eq!(scan.players[0]["league"], "ruby");
         assert!(scan.me_seen);
+    }
+
+    #[test]
+    fn rows_put_back_together_and_every_id_form() {
+        // what Windows hands back for two scoreboard rows: one piece per cell, the greyed #1234 apart from the name
+        let w = |x: f32, y: f32, t: &str| (x, y, 40.0, 24.0, t.to_string());
+        let pieces = vec![
+            w(1180.0, 70.0, "16"), w(590.0, 68.0, "TTVKIANFLOPPAYT"), w(795.0, 69.0, "#3972"), w(530.0, 70.0, "FLOPP"),
+            w(480.0, 70.0, "M"), w(1280.0, 71.0, "5"), w(595.0, 128.0, "OCAMS"), w(680.0, 128.0, "0662"), w(1180.0, 129.0, "13"),
+            w(280.0, 190.0, "THE"), w(330.0, 191.0, "BIG"), w(380.0, 190.0, "SPLASH"),
+        ];
+        let rows = rows_from_words(&pieces);
+        assert_eq!(rows, vec!["M FLOPP TTVKIANFLOPPAYT #3972 16 5", "OCAMS 0662 13", "THE BIG SPLASH"]);
+        let ids = embark_ids(&rows);
+        assert!(ids.iter().any(|(n, d)| n == &norm("TTVKIANFLOPPAYT") && d == "3972"));
+        assert!(ids.iter().any(|(n, d)| n == "ocams" && d == "0662"));
+        // glued, H for #, and words that only look like numbers
+        let ids = embark_ids(&["DUBASER4312 10 6".to_string(), "AZEZ H6061".to_string(), "BOSS BOSS 12".to_string()]);
+        assert!(ids.iter().any(|(n, d)| n == "dubaser" && d == "4312"));
+        assert!(ids.iter().any(|(n, d)| n == "azez" && d == "6061"));
+        assert!(!ids.iter().any(|(n, _)| n.contains("boss")));
+        // the whole row set is a scoreboard with the own ID seen
+        let rows_all: Vec<String> = ["M FLOPP TTVKIANFLOPPAYT #3972 16 5 10 0", "L OCAMS 0662 13 11 7 0", "M R4G DUBASER #4312 10 6 7 0",
+            "L 1998FPS 1105 6 7 10 0", "THE BIG SPLASH $20,000"].iter().map(|s| s.to_string()).collect();
+        let scan = match_lines(&rows_all, &[row(8880, "TheBigSplash#6897", "", 13)], "TTVKianFloppaYT#3972");
+        assert!(scan.me_seen && scan.is_scoreboard() && scan.players.is_empty(), "ids {} me {}", scan.ids, scan.me_seen);
     }
 
     #[test]
