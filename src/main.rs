@@ -135,7 +135,7 @@ impl App {
             return;
         }
         let window = match WindowBuilder::new()
-            .with_title("FINALS DATA")
+            .with_title("FINALS DATA for PC")
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 860.0))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
@@ -501,6 +501,12 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Watch(watch::Out::Toast(t))) => app.toast(target, &t),
+            Event::UserEvent(UserEvent::Watch(watch::Out::Resolved(name))) => {
+                if !name.eq_ignore_ascii_case(&app.s.player) {
+                    let s = Settings { player: name, ..app.s.clone() };
+                    app.apply(s);
+                }
+            }
             Event::UserEvent(UserEvent::Watch(watch::Out::Status(st))) => {
                 // get the overlay ready while the game loads, so the first pop-up needs no setup
                 if st["game"] == true && app.s.overlay {

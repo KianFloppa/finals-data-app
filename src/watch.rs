@@ -22,6 +22,8 @@ pub enum Cmd {
 pub enum Out {
     Toast(Value),
     Status(Value),
+    /// The typed name matched exactly one player: their full Embark name ("Name#1234"), to save instead.
+    Resolved(String),
 }
 
 /// The newest ranked board, shared with the scoreboard reader so it never downloads it twice.
@@ -148,13 +150,19 @@ pub struct Watcher {
     last_fetch: u64,
     hello_pending: bool,
     show_pending: bool,
+    /// Look the name up once (at start and when it changes), even with the game closed.
+    lookup_pending: bool,
+    looking: bool,
+    resolved: Option<String>,
 }
 
 impl Watcher {
     pub fn new(s: Settings, rx: Receiver<Cmd>, out: Box<dyn Fn(Out) + Send>, cache: RankedCache) -> Self {
+        let s_player_empty = { let e = s.player.trim().is_empty(); move || e };
         Watcher {
             s, rx, out, cache, boards: HashMap::new(), order: vec![], game: None, game_checked: None, exited: None,
             discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false,
+            lookup_pending: !s_player_empty(), looking: false, resolved: None,
         }
     }
 
@@ -162,10 +170,13 @@ impl Watcher {
         loop {
             match self.rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Cmd::Settings(s)) => {
-                    let player_changed = s.player.to_lowercase() != self.s.player.to_lowercase();
+                    // saving the full name we found ourselves is not a new player
+                    let same = s.player.eq_ignore_ascii_case(&self.s.player)
+                        || self.resolved.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&s.player));
                     self.s = s;
-                    if player_changed {
+                    if !same {
                         self.reset();
+                        self.lookup_pending = !self.s.player.is_empty();
                     }
                     self.status();
                 }
@@ -194,11 +205,17 @@ impl Watcher {
         self.order.clear();
         self.discovered = None;
         self.error.clear();
+        self.last_fetch = 0;
+        self.resolved = None;
     }
 
     fn active(&self) -> bool {
         !self.s.player.is_empty()
-            && (!self.s.only_game || self.game.is_some() || self.exited.is_some_and(|t| t.elapsed() < AFTER_EXIT) || self.show_pending)
+            && (!self.s.only_game
+                || self.game.is_some()
+                || self.exited.is_some_and(|t| t.elapsed() < AFTER_EXIT)
+                || self.show_pending
+                || self.lookup_pending)
     }
 
     fn tick(&mut self) {
@@ -262,11 +279,14 @@ impl Watcher {
     /// boards once to find the player on them.
     fn discover(&mut self) {
         self.discovered = Some(Instant::now());
+        self.looking = true;
+        self.status();
         let first = match self.fetch_current() {
             Ok(b) => b,
             Err(e) => {
                 self.error = format!("Could not reach the leaderboards: {e}");
                 self.discovered = Some(Instant::now() - Duration::from_secs(3 * 3600 - 120)); // try again in 2 min
+                self.looking = false;
                 self.status();
                 return;
             }
@@ -285,6 +305,8 @@ impl Watcher {
             std::thread::sleep(Duration::from_millis(1500)); // gentle on Embark's site
             self.read(&b.slug);
         }
+        self.looking = false;
+        self.lookup_pending = false;
         self.status();
     }
 
@@ -315,6 +337,12 @@ impl Watcher {
             self.order.push(slug.clone());
         }
         let row = embark::find(&b.rows, &self.s.player).cloned();
+        if let Some(r) = &row {
+            if !r.name.is_empty() && !r.name.eq_ignore_ascii_case(&self.s.player) && self.resolved.as_deref() != Some(r.name.as_str()) {
+                self.resolved = Some(r.name.clone());
+                (self.out)(Out::Resolved(r.name.clone()));
+            }
+        }
         let age = now_s().saturating_sub(b.updated / 1000);
         let in_session = self.game.is_some();
         let exited = self.exited.is_some();
@@ -451,6 +479,7 @@ impl Watcher {
         (self.out)(Out::Status(json!({
             "game": self.game.is_some(),
             "watching": self.active(),
+            "looking": self.looking,
             "boards": boards,
             "checked": self.last_fetch,
             "error": self.error,
