@@ -91,7 +91,7 @@ fn summary(notes: &[String]) -> String {
 }
 
 /// THE FINALS' save files folder (next to its settings file).
-fn save_dir() -> Option<PathBuf> {
+pub(crate) fn save_dir() -> Option<PathBuf> {
     Some(crate::game_settings::path().parent()?.parent()?.parent()?.join("SaveGames"))
 }
 

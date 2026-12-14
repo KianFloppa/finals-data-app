@@ -70,8 +70,14 @@ mod imp {
         }
     }
 
+    /// Is this key (a Windows virtual key code, mouse buttons included) held right now.
+    pub fn key_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    #[allow(dead_code)]
     pub fn tab_down() -> bool {
-        unsafe { (GetAsyncKeyState(VK_TAB.0 as i32) as u16 & 0x8000) != 0 }
+        key_down(VK_TAB.0)
     }
 
     pub fn set_autostart(on: bool) -> Result<(), String> {
@@ -145,6 +151,11 @@ mod imp {
     /// On Linux the scoreboard reader needs X11 (Proton games run under XWayland, which is X11).
     pub fn game_in_front(_pid: u32) -> bool {
         x11().is_some()
+    }
+
+    /// Linux: only Tab is supported (X11 key code 23); other keys need a keyboard-map lookup.
+    pub fn key_down(_vk: u16) -> bool {
+        tab_down()
     }
 
     pub fn tab_down() -> bool {

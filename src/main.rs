@@ -781,6 +781,11 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Note(n))) => {
+                // a problem with lobby ranks shows as a pop-up, once per problem, instead of only on the settings page
+                if n != app.scan_note && app.s.overlay && !app.s.paused {
+                    app.toast(target, &json!({"cls":"info","kicker":"LOBBY RANKS","big":"","side":"Could not read the scoreboard",
+                        "lines":[n.clone()],"league":"","sound":""}));
+                }
                 app.scan_note = n;
                 app.push_state();
             }

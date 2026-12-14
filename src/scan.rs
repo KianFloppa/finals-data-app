@@ -170,6 +170,116 @@ pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
     Scan { players: out.into_iter().map(|(_, v)| v).take(12).collect(), ids: ids.len(), me_seen }
 }
 
+/// The scoreboard key from THE FINALS' own key bindings file (SaveGames\EmbarkSaveGameClientKeyBindings.sav). The
+/// file only lists keys the player changed; nothing there means the default, Tab. Read like any file on the disk:
+/// the game itself is never touched.
+pub fn scoreboard_binding(data: &[u8]) -> Option<String> {
+    // the file is a list of length-prefixed names: ... ActionName, NameProperty, <action> ... KeyName, NameProperty, <key>
+    let mut words: Vec<String> = vec![];
+    let mut i = 0;
+    while i + 4 < data.len() {
+        let n = i32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        if (2..=80).contains(&n) && i + 4 + n as usize <= data.len() && data[i + 3 + n as usize] == 0 {
+            let w = &data[i + 4..i + 3 + n as usize];
+            if w.iter().all(|c| (32..127).contains(c)) {
+                words.push(String::from_utf8_lossy(w).to_string());
+                i += 4 + n as usize;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut action: Option<&str> = None;
+    for (k, w) in words.iter().enumerate() {
+        if w == "ActionName" {
+            action = words.get(k + 2).map(|s| s.as_str());
+        }
+        if w == "KeyName" && action.is_some_and(|a| a.to_ascii_lowercase().contains("scoreboard")) {
+            if let Some(key) = words.get(k + 2).filter(|k| *k != "None") {
+                return Some(key.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Unreal's key names to Windows virtual key codes (keyboard and mouse buttons).
+pub fn ue_key_to_vk(name: &str) -> Option<u16> {
+    let n = name.trim();
+    let single = n.len() == 1 && n.as_bytes()[0].is_ascii_alphabetic();
+    if single {
+        return Some(n.as_bytes()[0].to_ascii_uppercase() as u16);
+    }
+    let digits = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+    if let Some(i) = digits.iter().position(|d| d.eq_ignore_ascii_case(n)) {
+        return Some(0x30 + i as u16);
+    }
+    if let Some(f) = n.strip_prefix('F').and_then(|x| x.parse::<u16>().ok()).filter(|f| (1..=24).contains(f)) {
+        return Some(0x6F + f);
+    }
+    Some(match n {
+        "Tab" => 0x09,
+        "CapsLock" => 0x14,
+        "LeftShift" => 0xA0,
+        "RightShift" => 0xA1,
+        "LeftControl" => 0xA2,
+        "RightControl" => 0xA3,
+        "LeftAlt" => 0xA4,
+        "RightAlt" => 0xA5,
+        "Enter" => 0x0D,
+        "SpaceBar" => 0x20,
+        "BackSpace" => 0x08,
+        "Tilde" => 0xC0,
+        "Backslash" => 0xDC,
+        "Slash" => 0xBF,
+        "Comma" => 0xBC,
+        "Period" => 0xBE,
+        "Semicolon" => 0xBA,
+        "Apostrophe" => 0xDE,
+        "LeftBracket" => 0xDB,
+        "RightBracket" => 0xDD,
+        "Hyphen" => 0xBD,
+        "Equals" => 0xBB,
+        "Insert" => 0x2D,
+        "Delete" => 0x2E,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "RightMouseButton" => 0x02,
+        "MiddleMouseButton" => 0x04,
+        "ThumbMouseButton" => 0x05,
+        "ThumbMouseButton2" => 0x06,
+        _ => return None,
+    })
+}
+
+/// The key that opens the scoreboard: from the game's own key bindings, read again every 30 s; Tab if nothing set.
+struct KeyWatch {
+    read: Option<Instant>,
+    vk: u16,
+    name: String,
+}
+
+impl KeyWatch {
+    fn key(&mut self) -> u16 {
+        if self.read.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.read = Some(Instant::now());
+            let found = crate::signals::save_dir()
+                .and_then(|d| std::fs::read(d.join("EmbarkSaveGameClientKeyBindings.sav")).ok())
+                .and_then(|b| scoreboard_binding(&b))
+                .and_then(|k| ue_key_to_vk(&k).map(|vk| (k, vk)));
+            let (name, vk) = found.unwrap_or(("Tab".to_string(), 0x09));
+            if name != self.name {
+                crate::log::log(format!("lobby ranks: scoreboard key is {name}"));
+                self.name = name;
+                self.vk = vk;
+            }
+        }
+        self.vk
+    }
+}
+
 pub enum ScanOut {
     Panel(Value),
     Note(String),
@@ -181,6 +291,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
     let mut pid: Option<u32> = None;
     let mut pid_checked: Option<Instant> = None;
     let mut own: Option<(Instant, Arc<Board>)> = None;
+    let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
     loop {
         let (on, me) = {
             let s = settings.lock().unwrap();
@@ -200,7 +311,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
             continue;
         };
         let step = Duration::from_millis(100);
-        if crate::system::tab_down() && crate::system::game_in_front(p) {
+        let vk = key.key();
+        if crate::system::key_down(vk) && crate::system::game_in_front(p) {
             held += step;
         } else {
             held = Duration::ZERO;
@@ -219,13 +331,32 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
                 }
                 own.as_ref().map(|(_, b)| b.clone())
             });
+            let started = Instant::now();
             match (board, read_screen()) {
-                (None, _) => out(ScanOut::Note("Could not load the ranked board".into())),
-                (_, Err(e)) => out(ScanOut::Note(e)),
+                (None, _) => {
+                    crate::log::log("lobby ranks: could not load the ranked board");
+                    out(ScanOut::Note("Could not load the ranked board".into()))
+                }
+                (_, Err(e)) => {
+                    crate::log::log(format!("lobby ranks: {e}"));
+                    out(ScanOut::Note(e))
+                }
                 (Some(b), Ok(lines)) => {
                     let scan = match_lines(&lines, &b.rows, &me);
+                    crate::log::log(format!(
+                        "lobby ranks: {} text lines, {} player IDs, own ID {}, {} ranked, {} ms",
+                        lines.len(),
+                        scan.ids,
+                        if scan.me_seen { "seen" } else { "not seen" },
+                        scan.players.len(),
+                        started.elapsed().as_millis()
+                    ));
                     if scan.is_scoreboard() {
-                        out(ScanOut::Panel(json!({"players": scan.players, "read": scan.ids})));
+                        let note = format!(
+                            "Read {} players on the scoreboard. Only players in the ranked top 10,000 show up.",
+                            scan.ids
+                        );
+                        out(ScanOut::Panel(json!({"players": scan.players, "read": scan.ids, "note": note})));
                     } else {
                         // Tab in the menus, or the scoreboard was not open yet: show nothing, try again soon
                         crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", scan.ids));
@@ -418,6 +549,31 @@ mod tests {
         assert!(match_lines(&["RubyGuy#1235".to_string()], &rows, "").players.is_empty());
         assert!(match_lines(&["RubyGux#1234".to_string()], &rows, "").players.len() == 1);
         assert!(match_lines(&["Ruby#1234".to_string()], &rows, "").players.is_empty());
+    }
+
+    #[test]
+    fn scoreboard_key_from_the_game_file() {
+        fn name(s: &str) -> Vec<u8> {
+            let mut v = ((s.len() + 1) as i32).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v.push(0);
+            v
+        }
+        let mut f = b"GVAS....".to_vec();
+        for w in ["ActionName", "NameProperty", "Jump", "KeyName", "NameProperty", "SpaceBar", "ActionName", "NameProperty",
+                  "ShowScoreboard", "bShift", "BoolProperty", "KeyName", "NameProperty", "CapsLock"] {
+            f.extend(name(w));
+            f.extend_from_slice(&[0, 0, 0]);
+        }
+        assert_eq!(scoreboard_binding(&f).as_deref(), Some("CapsLock"));
+        assert_eq!(scoreboard_binding(b"GVAS nothing here"), None);
+        assert_eq!(ue_key_to_vk("Tab"), Some(0x09));
+        assert_eq!(ue_key_to_vk("CapsLock"), Some(0x14));
+        assert_eq!(ue_key_to_vk("Q"), Some(b'Q' as u16));
+        assert_eq!(ue_key_to_vk("Four"), Some(0x34));
+        assert_eq!(ue_key_to_vk("F5"), Some(0x74));
+        assert_eq!(ue_key_to_vk("ThumbMouseButton2"), Some(0x06));
+        assert_eq!(ue_key_to_vk("Gamepad_FaceButton_Bottom"), None);
     }
 
     #[test]

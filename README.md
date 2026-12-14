@@ -39,8 +39,10 @@ Written in Rust.
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
   restore it on the site, in another browser or in the app. No account.
-- **Lobby ranks (experimental, off by default):** hold Tab on the scoreboard and a panel shows which players in your
-  lobby are in the ranked top 10,000, with league and rank.
+- **Lobby ranks (experimental, off by default):** hold your scoreboard key on the match scoreboard and a panel shows
+  which players in your lobby are in the ranked top 10,000, with league and rank. Only whole Embark IDs (name and
+  #1234) count, only on a real match scoreboard; the key comes from the game's own key bindings file (Tab if unchanged,
+  Windows). Every reading is written to the log, and a problem shows as a pop-up.
 - **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
   Only one copy runs at a time.
 - **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and
