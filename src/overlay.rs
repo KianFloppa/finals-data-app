@@ -177,13 +177,27 @@ impl Overlay {
         let o = json!({"corner": s.corner, "scale": s.scale, "seconds": s.seconds, "volume": s.volume,
                        "sound": s.sound, "up": s.sound_up, "down": s.sound_down});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {o})"));
+        crate::stream::mirror("toast", &json!({"t": t, "o": o, "screen": self.screen()}));
         self.show(s);
     }
 
     pub fn panel(&mut self, p: &Value, s: &Settings) {
         let o = json!({"side": s.scan_side, "scale": s.scale, "seconds": s.seconds.max(6)});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
+        crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen()}));
         self.show(s);
+    }
+
+    /// Size of the screen the pop-ups show on, in the same pixels the page uses, so the OBS copy
+    /// (stream::popups_page) can draw them at the same size and place relative to the screen.
+    fn screen(&self) -> Value {
+        match self.window.primary_monitor().or_else(|| self.window.current_monitor()) {
+            Some(m) => {
+                let sf = m.scale_factor().max(0.5);
+                json!({"w": (m.size().width as f64 / sf).round(), "h": (m.size().height as f64 / sf).round()})
+            }
+            None => json!(null),
+        }
     }
 
     /// Hands the player's own sound files (if any) to the overlay page.

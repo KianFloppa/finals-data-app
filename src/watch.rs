@@ -548,7 +548,7 @@ impl Watcher {
                        "updated":t.updated/1000})
             })
             .collect();
-        *self.stream.lock().unwrap() = json!({
+        let v = json!({
             "player": self.boards.values().find(|t| !t.name.is_empty()).map(|t| t.name.clone()).unwrap_or(self.s.player.clone()),
             "game": self.game.is_some(),
             "boards": boards,
@@ -556,6 +556,8 @@ impl Watcher {
             "rubyCut": self.ruby_cut,
             "time": now_s(),
         });
+        crate::stream::state_changed(&v);
+        *self.stream.lock().unwrap() = v;
     }
 
     fn status(&self) {

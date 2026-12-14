@@ -27,6 +27,12 @@ Written in Rust.
   computer only): rank card, session numbers (since the app started, or "start a new session"), a rank-change banner with
   your pop-up sound, a goal bar (next league, Ruby cut-off, or an RS goal) and a ticker through every mode. Build the link at
   https://thefinals-data.pages.dev/overlay/ (the page works without the app too, then it reads the public API every 2 min).
+- **Your pop-ups on stream (1.0.8):** OBS Game Capture only records the game, never the pop-up window. The Browser Source
+  `http://127.0.0.1:47392/popups` (as big as the OBS canvas, above the game) shows exactly the same pop-ups: the app
+  pushes each one through `/events` (server-sent events) the moment it shows it on screen, and the page draws it with the
+  pop-up window's own code, in the same corner and at the same size relative to the screen. `?sound=1` plays the sound
+  in OBS too (off by default: desktop audio already records it). `/events` also tells the site's widgets when the rank
+  data changed, so the banner no longer waits for its 3 s check.
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
@@ -71,7 +77,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Hook keyboard or mouse input (low-level hooks) | No. The rank hotkey (Ctrl+Shift+F9) uses the normal `RegisterHotKey` API (XGrabKey on Linux) |
 | Open a handle to the game process | No. It only checks the process list for `Discovery.exe` (THE FINALS), like a launcher does |
 | Send fake input | No |
-| Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, can be switched off) |
+| Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
 
 The Tab key is read with `GetAsyncKeyState` (the same way push-to-talk keys work), only while lobby ranks is on and the
@@ -124,7 +130,8 @@ cargo test
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update (checks every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
-| `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, the site's overlay files (cached), your sounds |
+| `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files (cached), your sounds |
+| `assets/popups-bridge.js` | the part of `/popups` that receives the pushed pop-ups and draws them at the screen's size |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
 
