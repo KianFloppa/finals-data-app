@@ -2,7 +2,9 @@
 //! system as the other KianFloppa apps: version.json names the file and its SHA-256, the download is
 //! checked against it before anything is replaced, the running program is renamed (Windows allows that),
 //! the new one takes its place and starts, and the old copy is deleted on the next start.
-//! It never restarts while THE FINALS is running.
+//! 1.0.12: the app checks right when it starts and installs before any window opens (a second or two). Later, a new
+//! version installs by itself when the app is only in the tray and THE FINALS is closed; a click on Update installs
+//! at once, also while the game runs (the app is a separate program, the game is never affected).
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -51,8 +53,13 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
 }
 
 pub fn check() -> Result<Option<UpdateInfo>, String> {
+    check_within(Duration::from_secs(40))
+}
+
+/// The check with a time limit: at start it gets a few seconds, then the app opens anyway.
+pub fn check_within(limit: Duration) -> Result<Option<UpdateInfo>, String> {
     let t = crate::watch::now_s();
-    let text = crate::net::get_text(&format!("{}/version.json?t={t}", base()))?;
+    let text = crate::net::get_text_within(&format!("{}/version.json?t={t}", base()), limit)?;
     let info: UpdateInfo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok((is_newer(&info.version, VERSION) && info.mine().is_some()).then_some(info))
 }
@@ -71,14 +78,30 @@ fn side_files(exe: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Download, check, swap in, restart. Returns only on failure (nothing is changed then).
-pub fn install(info: &UpdateInfo, args: &[String]) -> Result<(), String> {
+/// `tray`: the new version starts in the tray (no window), like the copy it replaces.
+pub fn install(info: &UpdateInfo, args: &[String], tray: bool) -> Result<(), String> {
+    let r = install_inner(info, args, tray);
+    if let Err(e) = &r {
+        crate::log::log(format!("update to {} failed: {e}", info.version));
+    }
+    r
+}
+
+fn install_inner(info: &UpdateInfo, args: &[String], tray: bool) -> Result<(), String> {
     let f = info.mine().ok_or("no file for this system")?;
     if f.file.contains('/') || f.file.contains('\\') || f.file.contains("..") {
         return Err("bad file name in version.json".into());
     }
-    let data = crate::net::get_bytes(&format!("{}/{}", base(), f.file))?;
+    crate::log::log(format!("updating {VERSION} to {}", info.version));
+    // the version in the address: a cache never hands out the previous file for the new version.json
+    let mut data = crate::net::get_bytes(&format!("{}/{}?v={}", base(), f.file, info.version))?;
     if !sha_hex(&data).eq_ignore_ascii_case(f.sha256.trim()) {
-        return Err("download check failed (hash mismatch), nothing was changed".into());
+        // a server cache can lag a minute behind a new release: try once more after a short wait
+        std::thread::sleep(Duration::from_secs(3));
+        data = crate::net::get_bytes(&format!("{}/{}?v={}&r={}", base(), f.file, info.version, crate::watch::now_s()))?;
+        if !sha_hex(&data).eq_ignore_ascii_case(f.sha256.trim()) {
+            return Err("the download did not match (the server may still be updating), nothing was changed".into());
+        }
     }
     let magic: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
     if data.len() < 256 * 1024 || !data.starts_with(magic) {
@@ -103,9 +126,18 @@ pub fn install(info: &UpdateInfo, args: &[String]) -> Result<(), String> {
         crate::settings::config_dir().join("updated.json"),
         serde_json::json!({"version": info.version, "notes": info.notes}).to_string(),
     );
-    let mut a: Vec<String> = args.iter().filter(|a| a.as_str() != "--updated").cloned().collect();
+    let mut a: Vec<String> = args.iter().filter(|a| a.as_str() != "--updated" && a.as_str() != "--tray").cloned().collect();
+    if tray {
+        a.push("--tray".into());
+    }
     a.push("--updated".into());
-    let _ = std::process::Command::new(&exe).args(&a).spawn();
+    if let Err(e) = std::process::Command::new(&exe).args(&a).spawn() {
+        // the new file is in place; put the old one back so the app still starts next time
+        let _ = std::fs::rename(&exe, &new);
+        let _ = std::fs::rename(&old, &exe);
+        return Err(format!("could not start the new version: {e}"));
+    }
+    crate::log::log(format!("updated to {}, restarting", info.version));
     std::process::exit(0);
 }
 

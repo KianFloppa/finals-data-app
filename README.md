@@ -46,8 +46,10 @@ Written in Rust.
 - **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and
   the settings show the Steam, PlayStation and Xbox names and club Embark lists for it, so a wrong pick is easy to spot.
   The app and the site's "Me" profile always hold the same player.
-- **Self-update:** checked against a SHA-256 before anything is replaced, and never while THE FINALS is running.
-  A pop-up says when an update is ready (never during a match) and after it installed; "Check for updates" in the tray.
+- **Self-update:** checked against a SHA-256 before anything is replaced. Since 1.0.12 the app checks the moment it
+  starts and installs before any window opens (a second or two; slow internet: it opens after 4 s anyway). Later
+  updates install by themselves when only the tray is left and THE FINALS is closed; Update or Check for updates in the
+  tray menu installs at once, also while the game runs (the game is a separate program and never notices).
 
 ## How it gets the data
 
@@ -130,7 +132,7 @@ cargo test
 | `src/overlay.rs`, `assets/overlay.html` | the pop-up and the lobby panel (local page, strict CSP, outside text only as plain text) |
 | `src/scan.rs` | lobby ranks: screenshot, text recognition, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
-| `src/update.rs` | self-update (checks every 30 min) |
+| `src/update.rs` | self-update (at start before any window, then every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
 | `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files (cached), your sounds |
 | `src/signals.rs` | match signals while the game runs (long-lived UDP ports of the game, save file writes), written to the log |

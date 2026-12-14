@@ -48,7 +48,7 @@ pub fn num(n: i64) -> String {
     let s = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -208,7 +208,7 @@ impl Watcher {
                     }
                 }
                 Ok(Cmd::ShowRankNow) => {
-                    if self.discovered.is_some() && self.tracked().len() > 0 {
+                    if self.discovered.is_some() && !self.tracked().is_empty() {
                         self.rank_toast("show");
                     } else {
                         self.show_pending = true;
@@ -394,12 +394,11 @@ impl Watcher {
         if row.is_none() && embark::count_same_name(&b.rows, &self.s.player) > 1 {
             self.ambiguous = true;
         }
-        if let Some(r) = &row {
-            if !r.name.is_empty() && !r.name.eq_ignore_ascii_case(&self.s.player) && self.resolved.as_deref() != Some(r.name.as_str()) {
+        if let Some(r) = &row
+            && !r.name.is_empty() && !r.name.eq_ignore_ascii_case(&self.s.player) && self.resolved.as_deref() != Some(r.name.as_str()) {
                 self.resolved = Some(r.name.clone());
                 (self.out)(Out::Resolved(r.name.clone()));
             }
-        }
         let age = now_s().saturating_sub(b.updated / 1000);
         let in_session = self.game.is_some();
         let exited = self.exited.is_some();
@@ -474,11 +473,10 @@ impl Watcher {
                 let o = old.map(|x| (x.rank, x.score, x.league));
                 let n = new.map(|x| (x.rank, x.score, x.league));
                 if let Some(mut toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
-                    if let (Some(l), Some(lines)) = (sess_line, toast["lines"].as_array_mut()) {
-                        if lines.len() < 3 {
+                    if let (Some(l), Some(lines)) = (sess_line, toast["lines"].as_array_mut())
+                        && lines.len() < 3 {
                             lines.push(json!(l));
                         }
-                    }
                     (self.out)(Out::Toast(toast));
                 }
             }

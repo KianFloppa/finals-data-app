@@ -50,11 +50,10 @@ impl Probe {
             let mut notes = vec![];
             let closed: Vec<u16> = self.ports.keys().filter(|p| !now.contains(p)).copied().collect();
             for p in closed {
-                if let Some((since, long, _)) = self.ports.remove(&p) {
-                    if long {
+                if let Some((since, long, _)) = self.ports.remove(&p)
+                    && long {
                         notes.push(format!("closed after {}", mins(since.elapsed())));
                     }
-                }
             }
             for (since, long, at_start) in self.ports.values_mut() {
                 if !*long && since.elapsed() >= LONG {
@@ -65,7 +64,7 @@ impl Probe {
             }
             if !notes.is_empty() {
                 let long = self.ports.values().filter(|(_, l, _)| *l).count();
-                crate::log::log(format!("signal: game port {} ({long} long-lived open)", notes.join(", ")));
+                crate::log::log(format!("signal: game ports {} ({long} long-lived open)", summary(&notes)));
             }
         }
         for (name, t) in save_times() {
@@ -77,6 +76,18 @@ impl Probe {
         }
         self.started = true;
     }
+}
+
+/// "opened, opened, closed after 2m00s, closed after 2m00s" -> "2 opened, 2 closed after 2m00s": one short line.
+fn summary(notes: &[String]) -> String {
+    let mut seen: Vec<(&str, usize)> = vec![];
+    for n in notes {
+        match seen.iter_mut().find(|(t, _)| *t == n.as_str()) {
+            Some((_, c)) => *c += 1,
+            None => seen.push((n.as_str(), 1)),
+        }
+    }
+    seen.iter().map(|(t, c)| format!("{c} {t}")).collect::<Vec<_>>().join(", ")
 }
 
 /// THE FINALS' save files folder (next to its settings file).
@@ -193,5 +204,7 @@ mod tests {
         let mine: std::collections::HashSet<String> = ["55555".to_string()].into_iter().collect();
         assert_eq!(parse_proc_udp(t, &mine), vec![8080]);
         assert_eq!(mins(Duration::from_secs(552)), "9m12s");
+        let n: Vec<String> = ["open at start", "open at start", "closed after 2m00s", "open at start"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::summary(&n), "3 open at start, 1 closed after 2m00s");
     }
 }

@@ -316,11 +316,10 @@ fn events(mut c: TcpStream, settings: Arc<Mutex<Settings>>, size: Option<(u32, u
 
 /// The site's file: from memory (10 min), else from the site, else from the disk copy of the last good fetch.
 fn fetch_site(path: &str, cache: &Cache) -> Option<(String, Vec<u8>)> {
-    if let Some((t, m, b)) = cache.lock().unwrap().get(path) {
-        if t.elapsed() < Duration::from_secs(600) {
+    if let Some((t, m, b)) = cache.lock().unwrap().get(path)
+        && t.elapsed() < Duration::from_secs(600) {
             return Some((m.clone(), b.clone()));
         }
-    }
     let disk = crate::settings::data_dir().join("overlay-cache").join(path.trim_start_matches('/').replace('/', "_") + ".bin");
     let url = format!("{}{}", crate::site(), path);
     let got = crate::net::agent().get(&url).call().ok().and_then(|mut resp| {

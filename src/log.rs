@@ -8,13 +8,12 @@ pub fn log(msg: impl AsRef<str>) {
     let dir = crate::settings::data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("log.txt");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 200_000) {
-        if let Ok(t) = std::fs::read_to_string(&path) {
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 200_000)
+        && let Ok(t) = std::fs::read_to_string(&path) {
             let keep = &t[t.len() / 2..];
             let start = keep.find('\n').map(|i| i + 1).unwrap_or(0);
             let _ = std::fs::write(&path, &keep[start..]);
         }
-    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{} {}", crate::watch::now_s(), msg.as_ref());
     }

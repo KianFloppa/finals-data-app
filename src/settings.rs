@@ -124,11 +124,10 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join("settings.json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, s).is_ok() {
+        if let Ok(s) = serde_json::to_string_pretty(self)
+            && std::fs::write(&tmp, s).is_ok() {
                 let _ = std::fs::rename(&tmp, dir.join("settings.json"));
             }
-        }
     }
 }
 

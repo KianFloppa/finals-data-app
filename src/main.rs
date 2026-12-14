@@ -214,6 +214,7 @@ impl App {
     fn close_main(&mut self) {
         // dropping both frees the web view's memory; the tray keeps the app running
         self.main = None;
+        self.install_when_idle();
     }
 
     fn state(&self) -> Value {
@@ -246,11 +247,10 @@ impl App {
 
     fn apply(&mut self, new: Settings) {
         let new = new.clean();
-        if new.autostart != self.s.autostart {
-            if let Err(e) = system::set_autostart(new.autostart) {
+        if new.autostart != self.s.autostart
+            && let Err(e) = system::set_autostart(new.autostart) {
                 self.update_msg = format!("Could not change start with the computer: {e}");
             }
-        }
         if let Some(t) = &self.tray {
             t.pause.set_checked(new.paused);
         }
@@ -339,7 +339,7 @@ impl App {
         if !u.notes.is_empty() {
             lines.push(u.notes.clone());
         }
-        lines.push("Update from the app window or the tray menu".to_string());
+        lines.push("Installs by itself when the app window and the game are closed, or click Update in the tray menu".to_string());
         self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":format!("Version {} is ready", u.version),
             "lines":lines,"league":"","sound":""}));
     }
@@ -353,15 +353,30 @@ impl App {
         });
     }
 
-    fn install_update(&mut self) {
-        if let Some(u) = self.update.clone() {
-            if system::game_pid().is_some() {
-                self.update_msg = "Close THE FINALS first, the app never restarts while you play.".into();
-            } else if let Err(e) = update::install(&u, &self.args) {
-                self.update_msg = e;
-            }
+    /// A click on Update: install now, also while THE FINALS runs (the game is a separate program and never notices).
+    /// The app comes back the way it was: with its window, or only in the tray.
+    fn install_update(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let Some(u) = self.update.clone() else {
+            self.check_update_now();
+            return;
+        };
+        self.update_msg = format!("Updating to {}...", u.version);
+        self.push_state();
+        if let Err(e) = update::install(&u, &self.args, self.main.is_none()) {
+            self.update_msg = format!("The update did not work: {e}");
+            self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":"The update did not work",
+                "lines":[e, "Try again from the tray menu, or download the app again from the site"],"league":"","sound":""}));
             self.push_state();
         }
+    }
+
+    /// Installs a waiting update by itself when nobody is using the app: only in the tray and THE FINALS closed.
+    fn install_when_idle(&mut self) {
+        if let Some(u) = self.update.clone()
+            && self.main.is_none() && !self.game_running && system::game_pid().is_none()
+                && let Err(e) = update::install(&u, &self.args, true) {
+                    self.update_msg = format!("The update did not work: {e}");
+                }
     }
 
     fn on_site(&mut self, target: &EventLoopWindowTarget<UserEvent>, msg: &str) {
@@ -501,7 +516,7 @@ impl App {
             "show" => {
                 let _ = self.watch_tx.send(watch::Cmd::ShowRank);
             }
-            "update" => self.install_update(),
+            "update" => self.install_update(target),
             "open" => {
                 if let Some(u) = v["url"].as_str() {
                     system::open_link(u);
@@ -513,8 +528,17 @@ impl App {
 }
 
 /// A second start of the app only asks the running one to show its window.
-fn single_instance(proxy: EventLoopProxy<UserEvent>) -> bool {
-    match TcpListener::bind(("127.0.0.1", ONE_PORT)) {
+fn single_instance(proxy: EventLoopProxy<UserEvent>, just_updated: bool) -> bool {
+    let mut bound = TcpListener::bind(("127.0.0.1", ONE_PORT));
+    // right after an update the old copy may still hold the port for a moment: wait for it instead of handing over
+    // to it (it is about to exit, both would be gone)
+    let mut waited = 0;
+    while bound.is_err() && just_updated && waited < 50 {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 1;
+        bound = TcpListener::bind(("127.0.0.1", ONE_PORT));
+    }
+    match bound {
         Ok(l) => {
             std::thread::spawn(move || {
                 for c in l.incoming().flatten() {
@@ -555,10 +579,24 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    if !single_instance(proxy.clone()) {
+    let just_updated = args.iter().any(|a| a == "--updated");
+    if !single_instance(proxy.clone(), just_updated) {
         return;
     }
     update::cleanup_old();
+    // updates first: a new version installs before any window opens (a second or two). Slow or no internet: the app
+    // opens after a few seconds anyway and tries again in the background.
+    if !just_updated {
+        match update::check_within(Duration::from_secs(4)) {
+            Ok(Some(info)) => {
+                if let Err(e) = update::install(&info, &args, start_hidden) {
+                    eprintln!("update failed: {e}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log::log(format!("update check at start failed: {e}")),
+        }
+    }
     #[cfg(target_os = "linux")]
     system::menu_entry();
 
@@ -584,13 +622,14 @@ fn main() {
             .spawn(move || scan::run(sh, c, Box::new(move |o| { let _ = p.send_event(UserEvent::Scan(o)); })))
             .ok();
     }
-    // updates: 20 s after start, then every 30 minutes
+    // updates: checked above before anything opened; again after 2 minutes (in case the internet was not up yet),
+    // then every 30 minutes
     {
         let p = proxy.clone();
         std::thread::Builder::new()
             .name("update".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_secs(20));
+                std::thread::sleep(Duration::from_secs(120));
                 let mut first = true;
                 loop {
                     if let Ok(u) = update::check() {
@@ -657,8 +696,8 @@ fn main() {
                 let notice = update::take_notice().or_else(|| {
                     last.filter(|l| update::is_newer(update::VERSION, l)).map(|_| (update::VERSION.to_string(), String::new()))
                 });
-                if let Some((ver, notes)) = notice {
-                    if app.s.notify_update {
+                if let Some((ver, notes)) = notice
+                    && app.s.notify_update {
                         let mut lines = vec![];
                         if !notes.is_empty() {
                             lines.push(notes);
@@ -666,7 +705,6 @@ fn main() {
                         app.toast(target, &json!({"cls":"up","kicker":"FINALS DATA UPDATED","big":"","side":format!("Now on version {ver}"),
                             "lines":lines,"league":"","sound":""}));
                     }
-                }
                 if !start_hidden || app.tray.is_none() {
                     #[cfg(debug_assertions)]
                     let start = std::env::var("FD_PATH").unwrap_or_else(|_| if first_run { "/app/".into() } else { String::new() });
@@ -724,6 +762,9 @@ fn main() {
                 app.game_running = running;
                 app.status = st;
                 app.push_state();
+                if closed_now {
+                    app.install_when_idle();
+                }
                 if closed_now && app.announce_later {
                     app.announce_update(target);
                 }
@@ -743,18 +784,13 @@ fn main() {
                 app.scan_note = n;
                 app.push_state();
             }
-            Event::UserEvent(UserEvent::Update(u, first)) => {
+            Event::UserEvent(UserEvent::Update(u, _)) => {
                 if let Some(info) = u {
-                    // right after start and with the game closed: update at once (a restart of a second)
-                    if first && system::game_pid().is_none() && app.main.is_none() {
-                        if let Err(e) = update::install(&info, &app.args) {
-                            app.update_msg = e;
-                        }
-                    }
                     if let Some(t) = &app.tray {
                         t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
                     }
                     app.update = Some(info);
+                    app.install_when_idle(); // returns only if the app is in use or the update failed
                     app.push_state();
                     app.announce_update(target);
                 }
@@ -762,13 +798,12 @@ fn main() {
             Event::UserEvent(UserEvent::UpdateChecked(r)) => {
                 match r {
                     Ok(Some(info)) => {
-                        app.update_msg.clear();
+                        // the player asked: install right away
                         if let Some(t) = &app.tray {
                             t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
                         }
                         app.update = Some(info);
-                        app.announced = None;
-                        app.announce_update(target);
+                        app.install_update(target); // returns only if it failed (it says why)
                     }
                     Ok(None) => {
                         if let Some(t) = &app.tray {
@@ -778,7 +813,12 @@ fn main() {
                         app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Up to date",
                             "lines":[format!("You have the newest version, {}", update::VERSION)],"league":"","sound":""}));
                     }
-                    Err(e) => app.update_msg = format!("Could not check for updates: {e}"),
+                    Err(e) => {
+                        log::log(format!("update check failed: {e}"));
+                        app.update_msg = format!("Could not check for updates: {e}");
+                        app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":"Could not check for updates",
+                            "lines":[e],"league":"","sound":""}));
+                    }
                 }
                 app.push_state();
             }
@@ -804,7 +844,7 @@ fn main() {
                     let s = Settings { paused: t.pause.is_checked(), ..app.s.clone() };
                     app.apply(s);
                 } else if id == t.update.id() {
-                    if app.update.is_some() { app.install_update() } else { app.check_update_now() }
+                    app.install_update(target);
                 } else if id == t.quit.id() {
                     *cf = ControlFlow::Exit;
                 }

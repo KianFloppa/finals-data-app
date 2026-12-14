@@ -43,3 +43,13 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     }
     resp.body_mut().with_config().limit(48 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
 }
+
+/// Like get_text, with its own time limit (the update check at start must never hold the app up for long).
+pub fn get_text_within(url: &str, limit: Duration) -> Result<String, String> {
+    let mut resp = agent().get(url).config().timeout_global(Some(limit)).build().call().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    resp.body_mut().with_config().limit(1024 * 1024).read_to_string().map_err(|e| e.to_string())
+}
