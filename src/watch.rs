@@ -1,0 +1,526 @@
+//! The rank watcher (one background thread). While THE FINALS runs it reads the player's boards
+//! right after Embark refreshes them (about every 15 minutes), compares them with the last reading
+//! and sends a pop-up when the rank or score changed. When the game closes it keeps going until the
+//! last match has shown up on the boards, then sums up the session.
+//! Traffic: about one board page (~0.5 MB) per board the player is on, per 15 minutes, only while playing.
+
+use crate::embark::{self, Board, BoardInfo, Row};
+use crate::settings::Settings;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub enum Cmd {
+    Settings(Settings),
+    CheckNow,
+    ShowRank,
+}
+
+/// What the watcher tells the app.
+pub enum Out {
+    Toast(Value),
+    Status(Value),
+}
+
+/// The newest ranked board, shared with the scoreboard reader so it never downloads it twice.
+pub type RankedCache = Arc<Mutex<Option<Arc<Board>>>>;
+
+const REFRESH: u64 = 15 * 60; // Embark's refresh rhythm, seconds
+const RECHECK_MISSING: Duration = Duration::from_secs(30 * 60);
+const AFTER_EXIT: Duration = Duration::from_secs(25 * 60);
+
+pub fn now_s() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn num(n: i64) -> String {
+    let s = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+fn signed(n: i64) -> String {
+    if n > 0 { format!("+{}", num(n)) } else { num(n) }
+}
+
+pub fn league_slug(l: Option<u32>) -> String {
+    let n = embark::league_name(l);
+    if n.is_empty() || n == "Unranked" { String::new() } else { n.to_lowercase().replace(' ', "-") }
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    rank: u32,
+    score: i64,
+    league: Option<u32>,
+}
+
+impl From<&Row> for Seen {
+    fn from(r: &Row) -> Self {
+        Seen { rank: r.rank, score: r.score, league: r.league }
+    }
+}
+
+struct Tracked {
+    info: BoardInfo,
+    unit: String,
+    updated: u64,
+    now: Option<Seen>,
+    start: Option<Option<Seen>>,
+    name: String,
+    next: Instant,
+    /// Board data arrived after the game closed (the last match is in).
+    after_exit: bool,
+}
+
+/// One rank change, worked out from two readings of the same board. Pure, so it is unit tested.
+pub fn change_toast(
+    s: &Settings, label: &str, unit: &str, ranked: bool, old: Option<(u32, i64, Option<u32>)>, new: Option<(u32, i64, Option<u32>)>,
+) -> Option<Value> {
+    let kicker = label.to_uppercase();
+    match (old, new) {
+        (None, Some((rank, score, league))) => s.notify_gain.then(|| {
+            json!({"cls":"up","kicker":kicker,"big":format!("#{}", num(rank as i64)),"side":"new",
+                   "lines":[format!("You made the top 10,000 of {label}"), format!("{} {unit}", num(score))],
+                   "league": if ranked { league_slug(league) } else { String::new() },"sound":"up"})
+        }),
+        (Some((rank, _, _)), None) => s.notify_drop.then(|| {
+            json!({"cls":"down","kicker":kicker,"big":"10,000+","side":"out",
+                   "lines":[format!("You dropped out of the top 10,000 of {label}"), format!("You were #{}", num(rank as i64))],
+                   "league":"","sound":"down"})
+        }),
+        (Some((r0, s0, l0)), Some((r1, s1, l1))) => {
+            let places = r0 as i64 - r1 as i64; // positive = climbed
+            let own = s1 != s0;
+            let want = if own {
+                if s1 > s0 || places > 0 { s.notify_gain } else { s.notify_drop }
+            } else {
+                s.notify_pushed && places.unsigned_abs() >= s.pushed_min as u64 && places != 0
+            };
+            if !want || (places == 0 && !own) {
+                return None;
+            }
+            let up = if own { s1 > s0 || (s1 == s0 && places > 0) } else { places > 0 };
+            let side = match places {
+                0 => "same place".to_string(),
+                p if p > 0 => format!("up {} {}", num(p), if p == 1 { "place" } else { "places" }),
+                p => format!("down {} {}", num(-p), if p == -1 { "place" } else { "places" }),
+            };
+            let mut lines = vec![];
+            if own {
+                lines.push(format!("{} {unit}, now {}", signed(s1 - s0), num(s1)));
+            } else {
+                lines.push("Other players moved you".to_string());
+            }
+            if ranked && l0 != l1 && l1.is_some() {
+                let promo = l1 > l0;
+                lines.push(format!("{} {}", if promo { "Promoted to" } else { "Down to" }, embark::league_name(l1)));
+            }
+            Some(json!({"cls": if up {"up"} else {"down"},"kicker":kicker,"big":format!("#{}", num(r1 as i64)),"side":side,"from":r0,
+                        "lines":lines,"league": if ranked { league_slug(l1) } else { String::new() },
+                        "sound": if up {"up"} else {"down"}}))
+        }
+        (None, None) => None,
+    }
+}
+
+pub struct Watcher {
+    s: Settings,
+    rx: Receiver<Cmd>,
+    out: Box<dyn Fn(Out) + Send>,
+    cache: RankedCache,
+    boards: HashMap<String, Tracked>,
+    order: Vec<String>,
+    game: Option<u32>,
+    game_checked: Option<Instant>,
+    /// When the game closed (session summary pending).
+    exited: Option<Instant>,
+    discovered: Option<Instant>,
+    error: String,
+    last_fetch: u64,
+    hello_pending: bool,
+    show_pending: bool,
+}
+
+impl Watcher {
+    pub fn new(s: Settings, rx: Receiver<Cmd>, out: Box<dyn Fn(Out) + Send>, cache: RankedCache) -> Self {
+        Watcher {
+            s, rx, out, cache, boards: HashMap::new(), order: vec![], game: None, game_checked: None, exited: None,
+            discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false,
+        }
+    }
+
+    pub fn run(mut self) {
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Cmd::Settings(s)) => {
+                    let player_changed = s.player.to_lowercase() != self.s.player.to_lowercase();
+                    self.s = s;
+                    if player_changed {
+                        self.reset();
+                    }
+                    self.status();
+                }
+                Ok(Cmd::CheckNow) => {
+                    self.discovered = None;
+                    for t in self.boards.values_mut() {
+                        t.next = Instant::now();
+                    }
+                }
+                Ok(Cmd::ShowRank) => {
+                    // read the boards the player is on again first, so the numbers are the newest
+                    self.show_pending = true;
+                    for t in self.boards.values_mut().filter(|t| t.now.is_some()) {
+                        t.next = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.tick();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.boards.clear();
+        self.order.clear();
+        self.discovered = None;
+        self.error.clear();
+    }
+
+    fn active(&self) -> bool {
+        !self.s.player.is_empty()
+            && (!self.s.only_game || self.game.is_some() || self.exited.is_some_and(|t| t.elapsed() < AFTER_EXIT) || self.show_pending)
+    }
+
+    fn tick(&mut self) {
+        // the game check costs about a millisecond; every 10 seconds is plenty
+        if self.game_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            self.game_checked = Some(Instant::now());
+            let pid = crate::system::game_pid();
+            match (self.game, pid) {
+                (None, Some(_)) => {
+                    self.exited = None;
+                    self.hello_pending = self.s.hello;
+                    for t in self.boards.values_mut() {
+                        t.start = Some(t.now.clone());
+                        t.after_exit = false;
+                        t.next = Instant::now();
+                    }
+                    self.discovered = None; // look again: new boards (a new mode) may have started
+                    self.game = pid;
+                    self.status();
+                }
+                (Some(_), None) => {
+                    self.game = None;
+                    self.exited = Some(Instant::now());
+                    self.status();
+                }
+                _ => self.game = pid,
+            }
+        }
+        if !self.active() {
+            if self.exited.is_some_and(|t| t.elapsed() >= AFTER_EXIT) {
+                self.finish_session();
+            }
+            return;
+        }
+        if self.discovered.is_none_or(|t| t.elapsed() >= Duration::from_secs(3 * 3600)) {
+            self.discover();
+        }
+        let due: Vec<String> = self.order.iter().filter(|k| self.boards[*k].next <= Instant::now()).cloned().collect();
+        for slug in due {
+            self.read(&slug);
+        }
+        if self.hello_pending && self.discovered.is_some() {
+            self.hello_pending = false;
+            if self.s.hello {
+                self.rank_toast("hello");
+            }
+        }
+        if self.show_pending && self.discovered.is_some() {
+            self.show_pending = false;
+            self.rank_toast("show");
+        }
+        if let Some(t) = self.exited {
+            let found: Vec<&Tracked> = self.boards.values().filter(|b| b.now.is_some()).collect();
+            if t.elapsed() >= AFTER_EXIT || (!found.is_empty() && found.iter().all(|b| b.after_exit)) {
+                self.finish_session();
+            }
+        }
+    }
+
+    /// Reads the current ranked board, learns which boards are live, then reads each of this season's
+    /// boards once to find the player on them.
+    fn discover(&mut self) {
+        self.discovered = Some(Instant::now());
+        let first = match self.fetch_current() {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = format!("Could not reach the leaderboards: {e}");
+                self.discovered = Some(Instant::now() - Duration::from_secs(3 * 3600 - 120)); // try again in 2 min
+                self.status();
+                return;
+            }
+        };
+        let season = first.live.iter().filter(|b| b.kind == 1).map(|b| b.season).max().unwrap_or(first.info.season);
+        let wanted: Vec<BoardInfo> =
+            first.live.iter().filter(|b| b.season >= season || (b.kind != 1 && b.season == 0)).cloned().collect();
+        self.order = wanted.iter().map(|b| b.slug.clone()).collect();
+        self.boards.retain(|k, _| wanted.iter().any(|b| &b.slug == k));
+        let first_slug = first.info.slug.clone();
+        self.take(first);
+        for b in wanted {
+            if b.slug == first_slug {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(1500)); // gentle on Embark's site
+            self.read(&b.slug);
+        }
+        self.status();
+    }
+
+    fn fetch_current(&self) -> Result<Board, String> {
+        // the plain leaderboard address redirects to the current ranked season
+        let html = crate::net::get_text(embark::BASE.trim_end_matches('/'))?;
+        embark::parse(&html)
+    }
+
+    fn read(&mut self, slug: &str) {
+        match embark::fetch(slug) {
+            Ok(b) => self.take(b),
+            Err(e) => {
+                self.error = format!("{slug}: {e}");
+                if let Some(t) = self.boards.get_mut(slug) {
+                    t.next = Instant::now() + Duration::from_secs(120);
+                }
+                self.status();
+            }
+        }
+    }
+
+    fn take(&mut self, b: Board) {
+        self.error.clear();
+        self.last_fetch = now_s();
+        let slug = b.info.slug.clone();
+        if !self.order.contains(&slug) {
+            self.order.push(slug.clone());
+        }
+        let row = embark::find(&b.rows, &self.s.player).cloned();
+        let age = now_s().saturating_sub(b.updated / 1000);
+        let in_session = self.game.is_some();
+        let exited = self.exited.is_some();
+        let t = self.boards.entry(slug.clone()).or_insert_with(|| Tracked {
+            info: b.info.clone(),
+            unit: b.unit.clone(),
+            updated: 0,
+            now: None,
+            start: None,
+            name: String::new(),
+            next: Instant::now(),
+            after_exit: false,
+        });
+        let fresh = b.updated != t.updated;
+        let old = t.now.clone();
+        let new = row.as_ref().map(Seen::from);
+        let first_reading = t.updated == 0;
+        t.updated = b.updated;
+        t.info = b.info.clone();
+        t.unit = b.unit.clone();
+        if let Some(r) = &row {
+            t.name = r.name.clone();
+        }
+        // when to read again: just after Embark's next refresh; if Embark is late, check every 90 s for a while
+        t.next = if new.is_none() && old.is_none() {
+            Instant::now() + RECHECK_MISSING
+        } else if age < REFRESH {
+            Instant::now() + Duration::from_secs((REFRESH - age + 40).max(30))
+        } else if age < REFRESH + 10 * 60 {
+            Instant::now() + Duration::from_secs(90)
+        } else {
+            Instant::now() + Duration::from_secs(5 * 60)
+        };
+        if fresh && !first_reading {
+            if exited {
+                t.after_exit = true;
+            }
+            let label = t.info.label();
+            let (unit, ranked) = (t.unit.clone(), t.info.ranked());
+            t.now = new.clone();
+            if !self.s.paused && self.s.overlay {
+                let o = old.map(|x| (x.rank, x.score, x.league));
+                let n = new.map(|x| (x.rank, x.score, x.league));
+                if let Some(toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
+                    (self.out)(Out::Toast(toast));
+                }
+            }
+        } else {
+            t.now = new;
+        }
+        if t.start.is_none() && in_session {
+            t.start = Some(t.now.clone());
+        }
+        if b.info.ranked() {
+            *self.cache.lock().unwrap() = Some(Arc::new(b));
+        }
+        self.status();
+    }
+
+    fn tracked(&self) -> Vec<&Tracked> {
+        let mut v: Vec<&Tracked> = self.order.iter().filter_map(|k| self.boards.get(k)).filter(|t| t.now.is_some()).collect();
+        v.sort_by_key(|t| (!t.info.ranked(), t.now.as_ref().map(|n| n.rank).unwrap_or(u32::MAX)));
+        v
+    }
+
+    fn rank_toast(&mut self, why: &str) {
+        let list = self.tracked();
+        if list.is_empty() {
+            let msg = if self.s.player.is_empty() {
+                "Set your Embark name in the app first".to_string()
+            } else {
+                format!("{} is not in the top 10,000 of any board right now", self.s.player)
+            };
+            (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"","lines":[msg],"league":"","sound":""})));
+            return;
+        }
+        let main = list[0];
+        let n = main.now.as_ref().unwrap();
+        let mut lines = vec![if main.info.ranked() {
+            format!("{}, {} RS", embark::league_name(n.league), num(n.score))
+        } else {
+            format!("{} {}", num(n.score), main.unit)
+        }];
+        for t in list.iter().skip(1).take(3) {
+            let x = t.now.as_ref().unwrap();
+            lines.push(format!("{} #{}", t.info.label(), num(x.rank as i64)));
+        }
+        let kicker = if why == "hello" { format!("{} RIGHT NOW", main.info.label().to_uppercase()) } else { main.info.label().to_uppercase() };
+        (self.out)(Out::Toast(json!({"cls":"info","kicker":kicker,"big":format!("#{}", num(n.rank as i64)),"side":main.name,
+            "lines":lines,"league": if main.info.ranked() { league_slug(n.league) } else { String::new() },"sound":""})));
+    }
+
+    fn finish_session(&mut self) {
+        self.exited = None;
+        let mut lines = vec![];
+        for t in self.order.iter().filter_map(|k| self.boards.get(k)) {
+            let Some(start) = &t.start else { continue };
+            match (start, &t.now) {
+                (Some(a), Some(b)) if a.score != b.score || a.rank != b.rank => lines.push(format!(
+                    "{}: {} {}, #{} to #{}",
+                    t.info.label(),
+                    signed(b.score - a.score),
+                    t.unit,
+                    num(a.rank as i64),
+                    num(b.rank as i64)
+                )),
+                (None, Some(b)) => lines.push(format!("{}: new in the top 10,000 at #{}", t.info.label(), num(b.rank as i64))),
+                (Some(_), None) => lines.push(format!("{}: out of the top 10,000", t.info.label())),
+                _ => {}
+            }
+        }
+        for t in self.boards.values_mut() {
+            t.start = None;
+        }
+        if self.s.summary && self.s.overlay && !self.s.paused && !lines.is_empty() {
+            lines.truncate(5);
+            (self.out)(Out::Toast(json!({"cls":"info","kicker":"SESSION","big":"","side":"","lines":lines,"league":"","sound":"up"})));
+        }
+        self.status();
+    }
+
+    fn status(&self) {
+        let boards: Vec<Value> = self
+            .order
+            .iter()
+            .filter_map(|k| self.boards.get(k))
+            .filter(|t| t.now.is_some())
+            .map(|t| {
+                let n = t.now.as_ref().unwrap();
+                json!({"slug":t.info.slug,"label":t.info.label(),"rank":n.rank,"score":n.score,"unit":t.unit,
+                       "league":embark::league_name(n.league),"updated":t.updated/1000})
+            })
+            .collect();
+        (self.out)(Out::Status(json!({
+            "game": self.game.is_some(),
+            "watching": self.active(),
+            "boards": boards,
+            "checked": self.last_fetch,
+            "error": self.error,
+            "name": self.boards.values().find(|t| !t.name.is_empty()).map(|t| t.name.clone()).unwrap_or_default(),
+        })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_get_commas() {
+        assert_eq!(num(0), "0");
+        assert_eq!(num(999), "999");
+        assert_eq!(num(1000), "1,000");
+        assert_eq!(num(1234567), "1,234,567");
+        assert_eq!(num(-45000), "-45,000");
+        assert_eq!(signed(312), "+312");
+    }
+
+    #[test]
+    fn own_gain_pops_up_with_places_and_promotion() {
+        let s = Settings::default();
+        let t = change_toast(&s, "Ranked", "RS", true, Some((2140, 40908, Some(18))), Some((1980, 41220, Some(19)))).unwrap();
+        assert_eq!(t["cls"], "up");
+        assert_eq!(t["big"], "#1,980");
+        assert_eq!(t["side"], "up 160 places");
+        assert_eq!(t["lines"][0], "+312 RS, now 41,220");
+        assert_eq!(t["lines"][1], "Promoted to Diamond 2");
+        assert_eq!(t["league"], "diamond-2");
+        assert_eq!(t["sound"], "up");
+    }
+
+    #[test]
+    fn own_loss_and_settings() {
+        let mut s = Settings::default();
+        let t = change_toast(&s, "Ranked", "RS", true, Some((100, 50000, Some(20))), Some((130, 49800, Some(20)))).unwrap();
+        assert_eq!(t["cls"], "down");
+        assert_eq!(t["side"], "down 30 places");
+        s.notify_drop = false;
+        assert!(change_toast(&s, "Ranked", "RS", true, Some((100, 50000, None)), Some((130, 49800, None))).is_none());
+    }
+
+    #[test]
+    fn others_moving_you_is_off_by_default_then_needs_the_minimum() {
+        let mut s = Settings::default();
+        assert!(change_toast(&s, "PowerShift", "points", false, Some((168, 172341, None)), Some((175, 172341, None))).is_none());
+        s.notify_pushed = true;
+        s.pushed_min = 10;
+        assert!(change_toast(&s, "PowerShift", "points", false, Some((168, 172341, None)), Some((175, 172341, None))).is_none());
+        let t = change_toast(&s, "PowerShift", "points", false, Some((168, 172341, None)), Some((190, 172341, None))).unwrap();
+        assert_eq!(t["lines"][0], "Other players moved you");
+        assert_eq!(t["league"], "");
+    }
+
+    #[test]
+    fn entering_and_leaving_the_board() {
+        let s = Settings::default();
+        let t = change_toast(&s, "Quick Cash", "points", false, None, Some((9876, 5000, None))).unwrap();
+        assert_eq!(t["side"], "new");
+        let t = change_toast(&s, "Quick Cash", "points", false, Some((9990, 10, None)), None).unwrap();
+        assert_eq!(t["cls"], "down");
+        assert!(change_toast(&s, "x", "points", false, None, None).is_none());
+    }
+
+    #[test]
+    fn no_change_no_popup() {
+        let s = Settings { notify_pushed: true, pushed_min: 1, ..Default::default() };
+        assert!(change_toast(&s, "Ranked", "RS", true, Some((5, 100, Some(1))), Some((5, 100, Some(1)))).is_none());
+    }
+}

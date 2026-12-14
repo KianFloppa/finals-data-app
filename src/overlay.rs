@@ -1,0 +1,230 @@
+//! The pop-ups on top of the game: a small see-through window that never takes focus, ignores the
+//! mouse (clicks go to whatever is below it), stays on top and is hidden whenever nothing is showing.
+//! It is its own window, drawn by the system like any other app; it never touches the game.
+//! Works over "Windowed Fullscreen" (borderless). Some games in exclusive fullscreen hide every overlay.
+
+use base64::Engine;
+use serde_json::{Value, json};
+use tao::dpi::{PhysicalPosition, PhysicalSize};
+use tao::event_loop::EventLoopWindowTarget;
+use tao::window::{Window, WindowBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+use crate::UserEvent;
+use crate::settings::Settings;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Toast,
+    Panel,
+}
+
+pub struct Overlay {
+    pub kind: Kind,
+    pub window: Window,
+    pub webview: WebView,
+    pub visible: bool,
+}
+
+fn data(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+macro_rules! league {
+    ($($n:literal),*) => { vec![$(($n, &include_bytes!(concat!("../assets/leagues/", $n, ".webp"))[..])),*] };
+}
+
+pub fn html() -> String {
+    let leagues = league!(
+        "bronze-4", "bronze-3", "bronze-2", "bronze-1", "silver-4", "silver-3", "silver-2", "silver-1", "gold-4", "gold-3",
+        "gold-2", "gold-1", "platinum-4", "platinum-3", "platinum-2", "platinum-1", "diamond-4", "diamond-3", "diamond-2",
+        "diamond-1", "ruby"
+    );
+    let sounds: Vec<(&str, &[u8])> = vec![
+        ("steel", include_bytes!("../assets/sounds/steel.ogg")),
+        ("pluck", include_bytes!("../assets/sounds/pluck.ogg")),
+        ("bright", include_bytes!("../assets/sounds/bright.ogg")),
+        ("soft", include_bytes!("../assets/sounds/soft.ogg")),
+        ("tap", include_bytes!("../assets/sounds/tap.ogg")),
+    ];
+    let l: serde_json::Map<String, Value> = leagues.iter().map(|(k, b)| (k.to_string(), json!(data("image/webp", b)))).collect();
+    let s: serde_json::Map<String, Value> = sounds.iter().map(|(k, b)| (k.to_string(), json!(data("audio/ogg", b)))).collect();
+    include_str!("../assets/overlay.html")
+        .replace("%%FONT_B%%", &data("font/woff2", include_bytes!("../assets/fonts/barlow-condensed-latin-800-normal.woff2")))
+        .replace("%%FONT_I6%%", &data("font/woff2", include_bytes!("../assets/fonts/inter-latin-600-normal.woff2")))
+        .replace("%%FONT_I4%%", &data("font/woff2", include_bytes!("../assets/fonts/inter-latin-400-normal.woff2")))
+        .replace("%%LEAGUES%%", &Value::Object(l).to_string())
+        .replace("%%SOUNDS%%", &Value::Object(s).to_string())
+}
+
+/// Size of the overlay window in logical pixels (room for three pop-ups, or the scoreboard panel).
+fn logical_size(kind: Kind, s: &Settings) -> (f64, f64) {
+    let k = s.scale as f64 / 100.0;
+    match kind {
+        Kind::Toast => (470.0 * k, 400.0 * k),
+        Kind::Panel => (390.0 * k, 760.0 * k),
+    }
+}
+
+pub fn create(
+    target: &EventLoopWindowTarget<UserEvent>, ctx: &mut WebContext, kind: Kind, s: &Settings,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Result<Overlay, String> {
+    let mut wb = WindowBuilder::new()
+        .with_title(if kind == Kind::Toast { "FINALS DATA overlay" } else { "FINALS DATA scoreboard" })
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_resizable(false)
+        .with_focused(false)
+        .with_focusable(false)
+        .with_visible(false)
+        .with_inner_size(tao::dpi::LogicalSize::new(logical_size(kind, s).0, logical_size(kind, s).1));
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        wb = wb.with_skip_taskbar(true).with_undecorated_shadow(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tao::platform::unix::WindowBuilderExtUnix;
+        wb = wb.with_skip_taskbar(true).with_rgba_visual(true).with_app_paintable(true);
+    }
+    let window = wb.build(target).map_err(|e| e.to_string())?;
+    // Windows: click-through right away. Linux: only once the window exists on screen (see show_no_focus),
+    // GTK has nothing to apply it to before that.
+    #[cfg(windows)]
+    let _ = window.set_ignore_cursor_events(true);
+    let builder = WebViewBuilder::new_with_web_context(ctx)
+        .with_html(html())
+        .with_transparent(true)
+        .with_autoplay(true)
+        .with_focused(false)
+        .with_devtools(false)
+        .with_hotkeys_zoom(false)
+        .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
+        .with_ipc_handler(move |req| {
+            if req.body() == "idle" {
+                let _ = proxy.send_event(UserEvent::OverlayIdle(kind));
+            }
+        });
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_default_context_menus(false).with_browser_accelerator_keys(false)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&window).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
+    };
+    Ok(Overlay { kind, window, webview, visible: false })
+}
+
+impl Overlay {
+    /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).
+    fn place(&self, s: &Settings) {
+        let Some(m) = self.window.primary_monitor().or_else(|| self.window.current_monitor()) else { return };
+        let sf = m.scale_factor();
+        let (lw, lh) = logical_size(self.kind, s);
+        let (w, h) = ((lw * sf).round(), (lh * sf).round());
+        let (mx, my) = (m.position().x as f64, m.position().y as f64);
+        let (mw, mh) = (m.size().width as f64, m.size().height as f64);
+        let pad = 6.0 * sf;
+        let (x, y) = match self.kind {
+            Kind::Toast => match s.corner.as_str() {
+                "top-left" => (mx + pad, my + pad),
+                "top-center" => (mx + (mw - w) / 2.0, my + pad),
+                "bottom-right" => (mx + mw - w - pad, my + mh - h - 60.0 * sf),
+                "bottom-left" => (mx + pad, my + mh - h - 60.0 * sf),
+                _ => (mx + mw - w - pad, my + pad),
+            },
+            Kind::Panel => {
+                let y = my + (mh - h) / 2.0;
+                if s.scan_side == "right" { (mx + mw - w - pad, y) } else { (mx + pad, y) }
+            }
+        };
+        self.window.set_inner_size(PhysicalSize::new(w, h));
+        self.window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+
+    pub fn toast(&mut self, t: &Value, s: &Settings) {
+        let o = json!({"corner": s.corner, "scale": s.scale, "seconds": s.seconds, "volume": s.volume,
+                       "sound": s.sound, "up": s.sound_up, "down": s.sound_down});
+        let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {o})"));
+        self.show(s);
+    }
+
+    pub fn panel(&mut self, p: &Value, s: &Settings) {
+        let o = json!({"side": s.scan_side, "scale": s.scale, "seconds": s.seconds.max(6)});
+        let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
+        self.show(s);
+    }
+
+    pub fn play(&self, sound: &str, volume: u32) {
+        let _ = self.webview.evaluate_script(&format!("window.fd && fd.sound({}, {volume})", json!(sound)));
+    }
+
+    fn show(&mut self, s: &Settings) {
+        if !self.visible {
+            self.place(s);
+        }
+        self.visible = true;
+        show_no_focus(&self.window);
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+        hide_window(&self.window);
+    }
+}
+
+/// Shows the window without taking focus away from the game and puts it above it.
+#[cfg(windows)]
+fn show_no_focus(w: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_EX_LAYERED,
+    };
+    let hwnd = HWND(w.hwnd() as _);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        // tao already made it see-through for the mouse (WS_EX_LAYERED | WS_EX_TRANSPARENT); keep those and add
+        // "never activate" and "tool window" (no taskbar button, no Alt+Tab entry)
+        let want = ex | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED).0;
+        if want != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want as isize);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// tao never learned the window became visible (it was shown directly), so hide it directly too.
+#[cfg(windows)]
+fn hide_window(w: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let _ = ShowWindow(HWND(w.hwnd() as _), SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_window(w: &Window) {
+    w.set_visible(false);
+}
+
+#[cfg(not(windows))]
+fn show_no_focus(w: &Window) {
+    w.set_visible(true);
+    w.set_always_on_top(true);
+    let _ = w.set_ignore_cursor_events(true);
+}

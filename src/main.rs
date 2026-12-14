@@ -1,0 +1,584 @@
+//! FINALS DATA for PC (Windows and Linux).
+//!
+//! The main window IS the website (https://thefinals-data.pages.dev): nothing is rebuilt, every site
+//! update shows up in the app at once. App-only parts (the overlay settings on /app/) are written in the
+//! site's own code and only appear when the site runs inside the app (window.__FD_APP__).
+//!
+//! Next to it: a tray icon, the rank watcher (watch.rs), the pop-up overlay (overlay.rs) and the
+//! experimental scoreboard reader (scan.rs). Closing the window frees the web view completely; only the
+//! small tray part keeps running.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod embark;
+mod net;
+mod overlay;
+mod scan;
+mod settings;
+mod system;
+mod update;
+mod watch;
+
+use serde_json::{Value, json};
+use settings::Settings;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Icon, Window, WindowBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+
+pub const SITE_LIVE: &str = "https://thefinals-data.pages.dev";
+
+/// The site the app shows. Test builds (debug) can point at a local copy with FD_SITE=http://127.0.0.1:8000.
+fn site() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(s) = std::env::var("FD_SITE") {
+        return s.trim_end_matches('/').to_string();
+    }
+    SITE_LIVE.to_string()
+}
+
+fn site_host() -> String {
+    site().split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("").to_string()
+}
+/// Local port that makes sure only one copy runs (a second start just opens the first one's window).
+const ONE_PORT: u16 = 47_391;
+const HELLO: &str = "FINALS-DATA-APP";
+
+pub enum UserEvent {
+    Watch(watch::Out),
+    Scan(scan::ScanOut),
+    SiteIpc(String),
+    OverlayIdle(overlay::Kind),
+    Tray(TrayIconEvent),
+    Menu(MenuEvent),
+    Show,
+    Update(Option<update::UpdateInfo>, bool),
+}
+
+struct MainWindow {
+    window: Window,
+    webview: WebView,
+}
+
+struct TrayParts {
+    _icon: TrayIcon,
+    open: MenuItem,
+    show: MenuItem,
+    settings: MenuItem,
+    pause: CheckMenuItem,
+    quit: MenuItem,
+}
+
+struct App {
+    s: Settings,
+    shared: Arc<Mutex<Settings>>,
+    ctx: WebContext,
+    main: Option<MainWindow>,
+    toast: Option<overlay::Overlay>,
+    panel: Option<overlay::Overlay>,
+    tray: Option<TrayParts>,
+    watch_tx: Sender<watch::Cmd>,
+    status: Value,
+    update: Option<update::UpdateInfo>,
+    update_msg: String,
+    scan_note: String,
+    proxy: EventLoopProxy<UserEvent>,
+    args: Vec<String>,
+}
+
+fn icon(size: u32) -> Option<Icon> {
+    let rgba = if size == 32 { include_bytes!("../assets/icon/icon32.rgba").to_vec() } else { include_bytes!("../assets/icon/icon64.rgba").to_vec() };
+    Icon::from_rgba(rgba, size, size).ok()
+}
+
+fn os() -> &'static str {
+    if cfg!(windows) { "windows" } else { "linux" }
+}
+
+/// Only the site itself may talk to the app.
+fn from_site(url: &str) -> bool {
+    let site = site();
+    url == site || url.starts_with(&format!("{site}/")) || url.starts_with(&format!("{site}?")) || url.starts_with(&format!("{site}#"))
+}
+
+fn init_script() -> String {
+    format!(
+        r#"(function () {{
+  if (location.hostname !== "{host}") return;
+  window.__FD_APP__ = {{ version: "{v}", os: "{os}" }};
+  window.__fdSend = function (m) {{ try {{ window.ipc.postMessage(JSON.stringify(m)); }} catch (e) {{}} }};
+  var mark = function () {{ if (document.documentElement) document.documentElement.classList.add("inApp"); }};
+  mark(); document.addEventListener("DOMContentLoaded", mark);
+}})();"#,
+        v = update::VERSION,
+        os = os(),
+        host = site_host()
+    )
+}
+
+impl App {
+    fn open_main(&mut self, target: &EventLoopWindowTarget<UserEvent>, path: &str) {
+        if let Some(m) = &self.main {
+            m.window.set_visible(true);
+            m.window.set_minimized(false);
+            m.window.set_focus();
+            if !path.is_empty() {
+                let _ = m.webview.load_url(&format!("{}{path}", site()));
+            }
+            return;
+        }
+        let window = match WindowBuilder::new()
+            .with_title("FINALS DATA")
+            .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 860.0))
+            .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
+            .with_window_icon(icon(64))
+            .with_theme(Some(tao::window::Theme::Dark))
+            .build(target)
+        {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let proxy = self.proxy.clone();
+        let url = format!("{}{}", site(), if path.is_empty() { "/" } else { path });
+        let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
+            .with_url(url)
+            .with_initialization_script(init_script())
+            .with_autoplay(true)
+            .with_background_color((15, 15, 18, 255))
+            .with_devtools(cfg!(debug_assertions))
+            .with_navigation_handler(|url| {
+                if from_site(&url) || url.starts_with("about:") || url.starts_with("blob:") || url.starts_with("data:")
+                    || url.starts_with("https://www.youtube-nocookie.com/")
+                {
+                    true
+                } else {
+                    // every other link opens in the normal browser
+                    system::open_link(&url);
+                    false
+                }
+            })
+            .with_new_window_req_handler(|url, _| {
+                if from_site(&url) || url.starts_with("http") {
+                    system::open_link(&url);
+                }
+                NewWindowResponse::Deny
+            })
+            .with_ipc_handler(move |req| {
+                if from_site(&req.uri().to_string()) {
+                    let _ = proxy.send_event(UserEvent::SiteIpc(req.body().clone()));
+                }
+            });
+        #[cfg(not(target_os = "linux"))]
+        let webview = builder.build(&window);
+        #[cfg(target_os = "linux")]
+        let webview = {
+            use tao::platform::unix::WindowExtUnix;
+            use wry::WebViewBuilderExtUnix;
+            match window.default_vbox() {
+                Some(b) => builder.build_gtk(b),
+                None => return,
+            }
+        };
+        if let Ok(webview) = webview {
+            self.main = Some(MainWindow { window, webview });
+        }
+    }
+
+    fn close_main(&mut self) {
+        // dropping both frees the web view's memory; the tray keeps the app running
+        self.main = None;
+    }
+
+    fn state(&self) -> Value {
+        json!({
+            "version": update::VERSION,
+            "os": os(),
+            "settings": self.s,
+            "status": self.status,
+            "update": self.update.as_ref().map(|u| json!({"version": u.version, "notes": u.notes})),
+            "updateMsg": self.update_msg,
+            "scanNote": self.scan_note,
+            "tray": self.tray.is_some(),
+        })
+    }
+
+    fn push_state(&self) {
+        if let Some(m) = &self.main {
+            let _ = m.webview.evaluate_script(&format!(
+                "window.__fdApp && window.__fdApp.state && window.__fdApp.state({})",
+                self.state()
+            ));
+        }
+    }
+
+    fn apply(&mut self, new: Settings) {
+        let new = new.clean();
+        if new.autostart != self.s.autostart {
+            if let Err(e) = system::set_autostart(new.autostart) {
+                self.update_msg = format!("Could not change start with the computer: {e}");
+            }
+        }
+        if let Some(t) = &self.tray {
+            t.pause.set_checked(new.paused);
+        }
+        self.s = new;
+        self.s.save();
+        *self.shared.lock().unwrap() = self.s.clone();
+        let _ = self.watch_tx.send(watch::Cmd::Settings(self.s.clone()));
+        // a moved or resized overlay is placed again on its next pop-up
+        if let Some(o) = &mut self.toast {
+            o.hide();
+        }
+        if let Some(o) = &mut self.panel {
+            o.hide();
+        }
+        self.push_state();
+    }
+
+    fn ensure_overlay(&mut self, target: &EventLoopWindowTarget<UserEvent>, kind: overlay::Kind) {
+        let slot = if kind == overlay::Kind::Toast { &self.toast } else { &self.panel };
+        if slot.is_some() {
+            return;
+        }
+        match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone()) {
+            Ok(o) => {
+                if kind == overlay::Kind::Toast { self.toast = Some(o) } else { self.panel = Some(o) }
+            }
+            Err(e) => {
+                #[cfg(debug_assertions)]
+                eprintln!("overlay error: {e}");
+                self.update_msg = format!("The overlay could not start: {e}");
+            }
+        }
+    }
+
+    fn toast(&mut self, target: &EventLoopWindowTarget<UserEvent>, t: &Value) {
+        self.ensure_overlay(target, overlay::Kind::Toast);
+        let s = self.s.clone();
+        if let Some(o) = &mut self.toast {
+            o.toast(t, &s);
+        }
+    }
+
+    fn on_site(&mut self, target: &EventLoopWindowTarget<UserEvent>, msg: &str) {
+        #[cfg(debug_assertions)]
+        eprintln!("site says: {msg}");
+        let Ok(v) = serde_json::from_str::<Value>(msg) else { return };
+        match v["t"].as_str().unwrap_or("") {
+            "hello" => self.push_state(),
+            "set" => {
+                // merge the changed fields into the current settings; clean() checks every value
+                let mut cur = serde_json::to_value(&self.s).unwrap_or_default();
+                if let (Some(c), Some(n)) = (cur.as_object_mut(), v["s"].as_object()) {
+                    for (k, val) in n {
+                        if c.contains_key(k) {
+                            c.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+                if let Ok(s) = serde_json::from_value::<Settings>(cur) {
+                    self.apply(s);
+                }
+            }
+            "me" => {
+                if let Some(name) = v["name"].as_str() {
+                    let s = Settings { player: name.to_string(), ..self.s.clone() };
+                    self.apply(s);
+                }
+            }
+            "test" => match v["what"].as_str().unwrap_or("") {
+                "drop" => self.toast(target, &json!({"cls":"down","kicker":"RANKED","big":"#2,140","side":"down 160 places","from":1980,
+                    "lines":["-312 RS, now 40,908","Down to Diamond 3"],"league":"diamond-3","sound":"down"})),
+                "panel" => {
+                    self.ensure_overlay(target, overlay::Kind::Panel);
+                    let s = self.s.clone();
+                    let p = json!({"players":[
+                        {"name":"Example#0001","rank":12,"league":"ruby","leagueName":"Ruby","score":68120,"club":"ABC","me":false,"more":0},
+                        {"name":"You#1234","rank":1980,"league":"diamond-2","leagueName":"Diamond 2","score":41220,"club":"","me":true,"more":0},
+                        {"name":"Another#4321","rank":7311,"league":"platinum-1","leagueName":"Platinum 1","score":30005,"club":"","me":false,"more":1}],
+                        "note":"Test: this is how the scoreboard reader shows a lobby."});
+                    if let Some(o) = &mut self.panel {
+                        o.panel(&p, &s);
+                    }
+                }
+                "sound" => {
+                    self.ensure_overlay(target, overlay::Kind::Toast);
+                    let name = v["name"].as_str().unwrap_or("steel").to_string();
+                    if let Some(o) = &self.toast {
+                        o.play(&name, self.s.volume);
+                    }
+                }
+                _ => self.toast(target, &json!({"cls":"up","kicker":"RANKED","big":"#1,980","side":"up 160 places","from":2140,
+                    "lines":["+312 RS, now 41,220","Promoted to Diamond 2"],"league":"diamond-2","sound":"up"})),
+            },
+            "check" => {
+                let _ = self.watch_tx.send(watch::Cmd::CheckNow);
+            }
+            "show" => {
+                let _ = self.watch_tx.send(watch::Cmd::ShowRank);
+            }
+            "update" => {
+                if let Some(u) = self.update.clone() {
+                    if system::game_pid().is_some() {
+                        self.update_msg = "Close THE FINALS first, the app never restarts while you play.".into();
+                    } else if let Err(e) = update::install(&u, &self.args) {
+                        self.update_msg = e;
+                    }
+                    self.push_state();
+                }
+            }
+            "open" => {
+                if let Some(u) = v["url"].as_str() {
+                    system::open_link(u);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A second start of the app only asks the running one to show its window.
+fn single_instance(proxy: EventLoopProxy<UserEvent>) -> bool {
+    match TcpListener::bind(("127.0.0.1", ONE_PORT)) {
+        Ok(l) => {
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let mut line = String::new();
+                    let mut r = BufReader::new(&c);
+                    let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                    if r.read_line(&mut line).is_ok() && line.trim() == format!("{HELLO} show") {
+                        let _ = (&c).write_all(format!("{HELLO} ok\n").as_bytes());
+                        let _ = proxy.send_event(UserEvent::Show);
+                    }
+                }
+            });
+            true
+        }
+        Err(_) => {
+            // the port is taken: either our own first copy (then it answers) or some other program
+            if let Ok(mut c) = TcpStream::connect_timeout(&([127, 0, 0, 1], ONE_PORT).into(), Duration::from_secs(2)) {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = c.write_all(format!("{HELLO} show\n").as_bytes());
+                let mut line = String::new();
+                if BufReader::new(&c).read_line(&mut line).is_ok() && line.starts_with(HELLO) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let start_hidden = args.iter().any(|a| a == "--tray");
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia").exists() {
+        // WebKitGTK shows blank windows on some NVIDIA drivers without this
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    if !single_instance(proxy.clone()) {
+        return;
+    }
+    update::cleanup_old();
+    #[cfg(target_os = "linux")]
+    system::menu_entry();
+
+    let s = Settings::load();
+    let shared = Arc::new(Mutex::new(s.clone()));
+    let cache: watch::RankedCache = Arc::new(Mutex::new(None));
+
+    // rank watcher
+    let (watch_tx, watch_rx) = std::sync::mpsc::channel();
+    {
+        let p = proxy.clone();
+        let w = watch::Watcher::new(s.clone(), watch_rx, Box::new(move |o| { let _ = p.send_event(UserEvent::Watch(o)); }), cache.clone());
+        std::thread::Builder::new().name("rank-watch".into()).spawn(move || w.run()).ok();
+    }
+    // scoreboard reader (sleeps unless it is switched on and the game runs)
+    {
+        let p = proxy.clone();
+        let (sh, c) = (shared.clone(), cache.clone());
+        std::thread::Builder::new()
+            .name("scoreboard".into())
+            .spawn(move || scan::run(sh, c, Box::new(move |o| { let _ = p.send_event(UserEvent::Scan(o)); })))
+            .ok();
+    }
+    // updates: 20 s after start, then every 6 hours
+    {
+        let p = proxy.clone();
+        std::thread::Builder::new()
+            .name("update".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(20));
+                let mut first = true;
+                loop {
+                    if let Ok(u) = update::check() {
+                        let _ = p.send_event(UserEvent::Update(u, first));
+                    }
+                    first = false;
+                    std::thread::sleep(Duration::from_secs(6 * 3600));
+                }
+            })
+            .ok();
+    }
+    {
+        let p = proxy.clone();
+        TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));
+        let p = proxy.clone();
+        let p = Mutex::new(p);
+        MenuEvent::set_event_handler(Some(Arc::new(move |e| { let _ = p.lock().unwrap().send_event(UserEvent::Menu(e)); })));
+    }
+
+    let first_run = s.player.is_empty();
+    let mut app = App {
+        s,
+        shared,
+        ctx: WebContext::new(Some(settings::data_dir().join("webview"))),
+        main: None,
+        toast: None,
+        panel: None,
+        tray: None,
+        watch_tx,
+        status: json!({}),
+        update: None,
+        update_msg: String::new(),
+        scan_note: String::new(),
+        proxy,
+        args,
+    };
+
+    event_loop.run(move |event, target, cf| {
+        *cf = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                app.tray = make_tray();
+                if !start_hidden || app.tray.is_none() {
+                    #[cfg(debug_assertions)]
+                    let start = std::env::var("FD_PATH").unwrap_or_else(|_| if first_run { "/app/".into() } else { String::new() });
+                    #[cfg(not(debug_assertions))]
+                    let start = if first_run { "/app/".to_string() } else { String::new() };
+                    app.open_main(target, &start);
+                }
+                // test builds: FD_DEMO=1 shows a test pop-up and the panel a few seconds after start
+                #[cfg(debug_assertions)]
+                if std::env::var_os("FD_DEMO").is_some() {
+                    let p = app.proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(6));
+                        let _ = p.send_event(UserEvent::SiteIpc(r#"{"t":"test","what":"toast"}"#.into()));
+                        std::thread::sleep(Duration::from_millis(1500));
+                        let _ = p.send_event(UserEvent::SiteIpc(r#"{"t":"test","what":"drop"}"#.into()));
+                        let _ = p.send_event(UserEvent::SiteIpc(r#"{"t":"test","what":"panel"}"#.into()));
+                    });
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if app.main.as_ref().is_some_and(|m| m.window.id() == window_id) {
+                    if app.s.close_to_tray && app.tray.is_some() {
+                        app.close_main();
+                    } else {
+                        *cf = ControlFlow::Exit;
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::Show) => app.open_main(target, ""),
+            Event::UserEvent(UserEvent::SiteIpc(m)) => app.on_site(target, &m),
+            Event::UserEvent(UserEvent::OverlayIdle(kind)) => {
+                let o = if kind == overlay::Kind::Toast { &mut app.toast } else { &mut app.panel };
+                if let Some(o) = o {
+                    o.hide();
+                }
+            }
+            Event::UserEvent(UserEvent::Watch(watch::Out::Toast(t))) => app.toast(target, &t),
+            Event::UserEvent(UserEvent::Watch(watch::Out::Status(st))) => {
+                // get the overlay ready while the game loads, so the first pop-up needs no setup
+                if st["game"] == true && app.s.overlay {
+                    app.ensure_overlay(target, overlay::Kind::Toast);
+                    if app.s.scanner {
+                        app.ensure_overlay(target, overlay::Kind::Panel);
+                    }
+                }
+                app.status = st;
+                app.push_state();
+            }
+            Event::UserEvent(UserEvent::Scan(scan::ScanOut::Panel(p))) => {
+                app.scan_note.clear();
+                app.ensure_overlay(target, overlay::Kind::Panel);
+                let s = app.s.clone();
+                if let Some(o) = &mut app.panel {
+                    o.panel(&p, &s);
+                }
+            }
+            Event::UserEvent(UserEvent::Scan(scan::ScanOut::Note(n))) => {
+                app.scan_note = n;
+                app.push_state();
+            }
+            Event::UserEvent(UserEvent::Update(u, first)) => {
+                if let Some(info) = u {
+                    // right after start and with the game closed: update at once (a restart of a second)
+                    if first && system::game_pid().is_none() && app.main.is_none() {
+                        if let Err(e) = update::install(&info, &app.args) {
+                            app.update_msg = e;
+                        }
+                    }
+                    app.update = Some(info);
+                    app.push_state();
+                }
+            }
+            Event::UserEvent(UserEvent::Tray(e)) => {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    app.open_main(target, "");
+                }
+            }
+            Event::UserEvent(UserEvent::Menu(e)) => {
+                let Some(t) = &app.tray else { return };
+                let id = e.id();
+                if id == t.open.id() {
+                    app.open_main(target, "");
+                } else if id == t.settings.id() {
+                    app.open_main(target, "/app/");
+                } else if id == t.show.id() {
+                    let _ = app.watch_tx.send(watch::Cmd::ShowRank);
+                } else if id == t.pause.id() {
+                    let s = Settings { paused: t.pause.is_checked(), ..app.s.clone() };
+                    app.apply(s);
+                } else if id == t.quit.id() {
+                    *cf = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn make_tray() -> Option<TrayParts> {
+    let open = MenuItem::new("Open FINALS DATA", true, None);
+    let show = MenuItem::new("Show my rank now", true, None);
+    let settings = MenuItem::new("Overlay settings", true, None);
+    let pause = CheckMenuItem::new("Pause pop-ups", true, Settings::load().paused, None);
+    let quit = MenuItem::new("Quit", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[&open, &show, &settings, &PredefinedMenuItem::separator(), &pause, &PredefinedMenuItem::separator(), &quit])
+        .ok()?;
+    let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
+    let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("FINALS DATA")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+    Some(TrayParts { _icon: tray, open, show, settings, pause, quit })
+}

@@ -1,0 +1,110 @@
+# FINALS DATA for PC
+
+A free app for **Windows and Linux** that shows a pop-up on top of THE FINALS a few minutes after each match: your new
+rank, how many places you moved, your score change and promotions, with a short sound. The app window is the
+[FINALS DATA](https://thefinals-data.pages.dev) site itself, so leaderboards, weapons and your profile are in the same app.
+Written in Rust.
+
+**Download: https://thefinals-data.pages.dev/app/** (one file, no installer, it updates itself)
+
+## Features
+
+- **Rank pop-ups** for Ranked and every live mode board you are on: new rank, places up or down, score, promotions and
+  demotions, entering or dropping out of the top 10,000. Climbs and drops can be switched on or off separately, and
+  "other players moved me" pop-ups get a minimum number of places.
+- **Your rank when the game starts**, and a **session summary** when it closes (score and rank change on every board).
+- **5 sounds** (separate ones for climbs and drops), volume, position (5 corners), size and how long a pop-up stays.
+- **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
+  "This is me" on a player page also sets the name the overlay watches.
+- **Lobby ranks (experimental, off by default):** hold Tab on the scoreboard and a panel shows which players in your
+  lobby are in the ranked top 10,000, with league and rank.
+- **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
+  Only one copy runs at a time.
+- **Self-update:** checked against a SHA-256 before anything is replaced, and never while THE FINALS is running.
+
+## How it gets the data
+
+Embark publishes the top 10,000 of every THE FINALS leaderboard at `id.embark.games/the-finals/leaderboards`. Embark
+refreshes each board about every 15 minutes, so the app reads each board you are on once, right after its next refresh
+(about 0.5 MB), and only while the game is running. That is also why a pop-up comes a few minutes after a match, not
+right away. Only players in a board's top 10,000 can be shown; that is all Embark makes public.
+
+## Why anti-cheat has nothing to detect
+
+The pop-up is a separate, see-through, always-on-top window. It never takes focus and every click goes through it.
+
+| What cheats do | FINALS DATA for PC |
+|---|---|
+| Inject a DLL into the game | No |
+| Read or write game memory | No |
+| Hook DirectX, Vulkan or OpenGL | No |
+| Hook keyboard or mouse input (low-level hooks) | No |
+| Open a handle to the game process | No. It only checks the process list for `Discovery.exe` (THE FINALS), like a launcher does |
+| Send fake input | No |
+| Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
+
+The Tab key is read with `GetAsyncKeyState` (the same way push-to-talk keys work), only while lobby ranks is on and the
+game is in front.
+
+The pop-ups show over **Windowed Fullscreen** (borderless). Exclusive fullscreen can hide every overlay.
+
+## Light on your PC
+
+- 0 % CPU while waiting. The game check runs every 10 seconds and takes about a millisecond.
+- No web view runs until you open the window or the game starts. Closing the window frees its web view, and the
+  pop-up window stays hidden between pop-ups.
+- No network traffic while the game is closed.
+
+## Requirements
+
+- **Windows 10 or 11** with the WebView2 runtime (part of Windows 11 and of updated Windows 10). The app is not code-signed
+  yet, so Windows may warn that it is new: More info, then Run anyway.
+- **Linux** (x86_64, glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora, Arch, SteamOS desktop mode) with WebKitGTK 4.1
+  (`libwebkit2gtk-4.1-0`). Make the file runnable (`chmod +x FinalsData-linux-x86_64`) and start it; on its first start it
+  adds itself to your app menu. Tray icon: libayatana-appindicator (most desktops have it). Lobby ranks on Linux: X11 or
+  XWayland and `tesseract`. On the Steam Deck, overlays show in desktop mode, not in Game Mode.
+
+## Build
+
+Everything builds on Linux, the Windows exe too:
+
+```
+rustup target add x86_64-pc-windows-msvc
+cargo install cargo-xwin cargo-zigbuild
+pip install ziglang
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+cargo test
+./release.sh "what changed"      # OUT=<folder> to choose where the files go
+```
+
+- Windows: `cargo xwin build --release --target x86_64-pc-windows-msvc`. The WebView2 loader and the C runtime are built in,
+  so it is one exe without DLLs.
+- Linux: `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.35`, so one file runs on older distributions too.
+- Debug builds can show a local copy of the site (`FD_SITE=http://127.0.0.1:8765`), open a page first (`FD_PATH=/app/`)
+  and show test pop-ups (`FD_DEMO=1`). Under `Xvfb`, a program named `Discovery.exe` (a copy of `sleep`) acts as the game.
+
+| File | What |
+|---|---|
+| `src/main.rs` | windows, tray, messages between the site and the app, single instance |
+| `src/watch.rs` | rank watcher: reads the boards after each refresh, works out the pop-ups (`change_toast`, unit tested) |
+| `src/embark.rs` | reads Embark's board pages, finds a player by Embark, Steam, PlayStation or Xbox name |
+| `src/overlay.rs`, `assets/overlay.html` | the pop-up and the lobby panel (local page, strict CSP, outside text only as plain text) |
+| `src/scan.rs` | lobby ranks: screenshot, text recognition, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
+| `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
+| `src/update.rs` | self-update |
+| `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
+
+Messages from the site are only accepted from pages on `https://thefinals-data.pages.dev`, and every setting is checked and
+clamped. Links to other sites open in your normal browser.
+
+## License
+
+The code is MIT licensed (see `LICENSE`). Not covered by it:
+
+- `assets/leagues/`: THE FINALS league icons, which belong to Embark Studios. They are used here only to show leagues, as on
+  the FINALS DATA site.
+- `assets/sounds/`: Kenney sounds, CC0 (see `assets/sounds/CREDITS.md`).
+- `assets/fonts/`: Inter and Barlow Condensed, SIL Open Font License (license files next to them).
+
+Fan project by [KianFloppa](https://kianfloppa.pages.dev). Not affiliated with or endorsed by Embark Studios.
+THE FINALS is a trademark of Embark Studios AB.
