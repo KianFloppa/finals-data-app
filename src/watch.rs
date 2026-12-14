@@ -36,7 +36,14 @@ pub enum Out {
 /// The newest ranked board, shared with the scoreboard reader so it never downloads it twice.
 pub type RankedCache = Arc<Mutex<Option<Arc<Board>>>>;
 
-const REFRESH: u64 = 15 * 60; // Embark's refresh rhythm, seconds
+const REFRESH: u64 = 15 * 60; // Embark rebuilds its pages about this often (seconds); used when FINALS DATA can't be reached
+/// FINALS DATA's own record of when Embark really updated each board (its Worker checks every board around the
+/// expected update and compares every row). Embark's page time changes every few minutes, but the numbers about once
+/// an hour, so the app asks this small list every 2 minutes and downloads a board from Embark only when it has new
+/// numbers (plus one safety look every 30 minutes). Without an answer the old 15-minute rhythm is used.
+const WORKER_BOARDS: &str = "https://thefinals-data.eggers-kian.workers.dev/v1/boards";
+const WORKER_EVERY: Duration = Duration::from_secs(120);
+const SAFETY_LOOK: Duration = Duration::from_secs(30 * 60);
 const RECHECK_MISSING: Duration = Duration::from_secs(30 * 60);
 const AFTER_EXIT: Duration = Duration::from_secs(25 * 60);
 
@@ -174,6 +181,10 @@ pub struct Watcher {
     change_id: u64,
     last_change: Value,
     ruby_cut: Option<i64>,
+    /// per board: (when Embark's numbers last changed, when the next update is expected), both ms; from FINALS DATA
+    known: HashMap<String, (u64, Option<u64>)>,
+    known_at: Option<Instant>,
+    known_ok: bool,
 }
 
 impl Watcher {
@@ -184,6 +195,7 @@ impl Watcher {
             discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false, game_pids: vec![], probe: Default::default(),
             lookup_pending: !s_player_empty(), looking: false, resolved: None, ambiguous: false,
             stream, change_id: 0, last_change: Value::Null, ruby_cut: None,
+            known: HashMap::new(), known_at: None, known_ok: false,
         }
     }
 
@@ -307,6 +319,9 @@ impl Watcher {
         if self.discovered.is_none_or(|t| t.elapsed() >= Duration::from_secs(3 * 3600)) {
             self.discover();
         }
+        if self.known_at.is_none_or(|t| t.elapsed() >= WORKER_EVERY) {
+            self.ask_worker();
+        }
         let due: Vec<String> = self.order.iter().filter(|k| self.boards[*k].next <= Instant::now()).cloned().collect();
         for slug in due {
             self.read(&slug);
@@ -327,6 +342,40 @@ impl Watcher {
                 self.finish_session();
             }
         }
+    }
+
+    /// Asks FINALS DATA which boards Embark has updated; a board with newer numbers than ours is read right away.
+    fn ask_worker(&mut self) {
+        self.known_at = Some(Instant::now());
+        let list = crate::net::get_text_within(WORKER_BOARDS, Duration::from_secs(8))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok());
+        let Some(list) = list else {
+            if self.known_ok {
+                crate::log::log("FINALS DATA update times not reachable: back to checking Embark every 15 minutes");
+            }
+            self.known_ok = false;
+            return;
+        };
+        self.known_ok = true;
+        for b in list {
+            let (Some(slug), Some(at)) = (b["slug"].as_str(), b["data_at"].as_u64()) else { continue };
+            self.known.insert(slug.to_string(), (at, b["next_expected"].as_u64()));
+        }
+        let now = Instant::now();
+        for (slug, t) in self.boards.iter_mut() {
+            if let Some((at, _)) = self.known.get(slug) {
+                // FINALS DATA saw a page from after ours with other numbers: Embark has an update for us
+                if t.updated != 0 && *at > t.updated && t.next > now {
+                    t.next = now;
+                }
+            }
+        }
+    }
+
+    /// The soonest expected Embark update of the boards we watch (ms), for the settings page.
+    fn next_expected(&self) -> Option<u64> {
+        self.order.iter().filter_map(|k| self.known.get(k).and_then(|x| x.1)).min()
     }
 
     /// Reads the current ranked board, learns which boards are live, then reads each of this season's
@@ -399,6 +448,14 @@ impl Watcher {
                 self.resolved = Some(r.name.clone());
                 (self.out)(Out::Resolved(r.name.clone()));
             }
+        // Embark runs several servers, each with its own copy of the page: an older copy than the one we have is
+        // skipped (it would look like a rank going back and then forward again)
+        if let Some(t) = self.boards.get_mut(&slug) {
+            if t.updated != 0 && b.updated < t.updated {
+                t.next = Instant::now() + Duration::from_secs(90);
+                return;
+            }
+        }
         let age = now_s().saturating_sub(b.updated / 1000);
         let in_session = self.game.is_some();
         let exited = self.exited.is_some();
@@ -425,9 +482,12 @@ impl Watcher {
             t.name = r.name.clone();
             t.plat = [r.steam.clone(), r.psn.clone(), r.xbox.clone(), r.club.clone()];
         }
-        // when to read again: just after Embark's next refresh; if Embark is late, check every 90 s for a while
+        // when to read again: with FINALS DATA's update times, when it says Embark has new numbers (asked every
+        // 2 minutes) or after 30 minutes at the latest; without them, just after Embark's next page rebuild
         t.next = if new.is_none() && old.is_none() {
             Instant::now() + RECHECK_MISSING
+        } else if self.known_ok {
+            Instant::now() + SAFETY_LOOK
         } else if age < REFRESH {
             Instant::now() + Duration::from_secs((REFRESH - age + 40).max(30))
         } else if age < REFRESH + 10 * 60 {
@@ -604,6 +664,7 @@ impl Watcher {
                 .map(|t| json!({"name": t.name, "steam": t.plat[0], "psn": t.plat[1], "xbox": t.plat[2], "club": t.plat[3]})),
             "boards": boards,
             "checked": self.last_fetch,
+            "nextUpdate": self.next_expected(),
             "error": self.error,
             "name": self.boards.values().find(|t| !t.name.is_empty()).map(|t| t.name.clone()).unwrap_or_default(),
         })));

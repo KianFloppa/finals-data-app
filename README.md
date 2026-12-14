@@ -72,9 +72,14 @@ Written in Rust.
 ## How it gets the data
 
 Embark publishes the top 10,000 of every THE FINALS leaderboard at `id.embark.games/the-finals/leaderboards`. Embark
-refreshes each board about every 15 minutes, so the app reads each board you are on once, right after its next refresh
-(about 0.5 MB), and only while the game is running. That is also why a pop-up comes a few minutes after a match, not
-right away. Only players in a board's top 10,000 can be shown; that is all Embark makes public.
+rebuilds those pages every few minutes, but the numbers on them change much less often: most boards about once an hour,
+right after the full hour (measured 2026-12-14). Since 1.0.20 the app asks FINALS DATA's small update list
+(`/v1/boards`, a few KB, every 2 minutes while it watches) when Embark really updated each board, and downloads a board
+(about 0.5 MB) only when it has new numbers, plus one safety look every 30 minutes. Older copies that another Embark
+server still serves are skipped, so a rank never jumps back. Without the list the app reads each board right after
+Embark's next page rebuild, as before. Everything runs only while the game is running. That is also why a pop-up comes
+a while after a match, not right away: the numbers arrive with Embark's next update. The settings page shows when that
+is expected. Only players in a board's top 10,000 can be shown; that is all Embark makes public.
 
 ## Is it allowed?
 
