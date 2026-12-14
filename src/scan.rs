@@ -518,7 +518,30 @@ fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache)
 
 pub enum ScanOut {
     Panel(Value),
+    /// The scoreboard key was let go: fade the panel out.
+    PanelHide,
     Note(String),
+}
+
+/// Blanks the app's own windows (pop-ups, the lobby panel) out of a screen picture, so the reader never reads them.
+/// `px`: 4 bytes per pixel, `w` x `h`, taken at screen position (x0, y0).
+fn mask_own_windows(px: &mut [u8], w: i32, h: i32, x0: i32, y0: i32) {
+    let rects = *crate::overlay::OWN_RECTS.lock().unwrap();
+    for (rx, ry, rw, rh) in rects.into_iter().flatten() {
+        let (ax, ay) = ((rx - x0).max(0), (ry - y0).max(0));
+        let (bx, by) = ((rx + rw - x0).min(w), (ry + rh - y0).min(h));
+        for y in ay..by {
+            let row = (y * w) as usize * 4;
+            for x in ax..bx {
+                let i = row + x as usize * 4;
+                if i + 3 < px.len() {
+                    px[i] = 0;
+                    px[i + 1] = 0;
+                    px[i + 2] = 0;
+                }
+            }
+        }
+    }
 }
 
 pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::watch::StreamShared, out: Box<dyn Fn(ScanOut) + Send>) {
@@ -533,6 +556,9 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let mut pid_checked: Option<Instant> = None;
     let mut own: Option<(Instant, Arc<Board>)> = None;
     let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
+    // this key press: crossed the threshold, the panel is showing, readings tried, the next try; the last result
+    let (mut pressed, mut shown, mut tries, mut next_try) = (false, false, 0u32, Instant::now());
+    let mut last_panel: Option<(Instant, Value)> = None;
     loop {
         let (on, me, lobby_board, lobby_best) = {
             let s = settings.lock().unwrap();
@@ -552,16 +578,41 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
             std::thread::sleep(Duration::from_secs(1));
             continue;
         };
-        let step = Duration::from_millis(100);
+        let step = Duration::from_millis(50);
         let vk = key.key();
         if crate::system::key_down(vk) && crate::system::game_in_front(p) {
             held += step;
         } else {
             held = Duration::ZERO;
+            if pressed {
+                // let go: the panel fades out, like the scoreboard closing
+                pressed = false;
+                if shown {
+                    shown = false;
+                    out(ScanOut::PanelHide);
+                }
+            }
         }
-        // never while the lobby ranks panel is on screen: the picture would read the panel's own names
-        let panel_up = crate::overlay::PANEL_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
-        if held >= Duration::from_millis(300) && !panel_up && last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        // the key went down: show the last reading of this match at once (a newer one follows)
+        if held >= Duration::from_millis(100) && !pressed {
+            pressed = true;
+            tries = 0;
+            next_try = Instant::now();
+            if let Some((t, v)) = &last_panel {
+                if t.elapsed() < Duration::from_secs(90) {
+                    out(ScanOut::Panel(v.clone()));
+                    shown = true;
+                }
+            }
+        }
+        // a new reading: at most every 4 s; while the scoreboard is still opening, again after 150 ms (up to 5 tries)
+        let due = pressed
+            && tries < 5
+            && Instant::now() >= next_try
+            && (tries > 0 || last.is_none_or(|t| t.elapsed() > Duration::from_secs(4)));
+        if due {
+            tries += 1;
+            next_try = Instant::now() + Duration::from_millis(150);
             last = Some(Instant::now());
             // the ranked board: the one the rank watcher already has, or our own copy (refreshed every 30 min)
             let board = cache.lock().unwrap().clone().or_else(|| {
@@ -622,13 +673,18 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                         } else {
                             format!("Read {} players. {chosen} rank only. Only top 10,000 players show up.", scan.ids)
                         };
-                        out(ScanOut::Panel(json!({"players": players, "read": scan.ids, "note": note,
+                        let panel = json!({"players": players, "read": scan.ids, "note": note,
                             "title": format!("LOBBY: {}", chosen.to_uppercase()), "chosen": chosen,
-                            "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })})));
+                            "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })});
+                        tries = 5; // done for this press
+                        if pressed {
+                            out(ScanOut::Panel(panel.clone()));
+                            shown = true;
+                        }
+                        last_panel = Some((Instant::now(), panel));
                     } else {
-                        // Tab in the menus, or the scoreboard was not open yet: show nothing, try again soon
+                        // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held
                         crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", scan.ids));
-                        last = Some(Instant::now() - Duration::from_secs(8));
                     }
                 }
             }
@@ -685,6 +741,7 @@ fn read_screen() -> Result<Vec<String>, String> {
         if !ok || lines == 0 {
             return Err("Could not take a picture of the screen".into());
         }
+        mask_own_windows(&mut px, cw, ch, x0, y0);
         if px.chunks_exact(4).step_by(97).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8) {
             return Err("The screen picture was black. Set THE FINALS to Windowed Fullscreen".into());
         }
@@ -760,10 +817,12 @@ fn read_screen() -> Result<Vec<String>, String> {
     if img.data.len() < (cw * ch * 4) as usize {
         return Err("Unexpected screen format".into());
     }
+    let mut data = img.data;
+    mask_own_windows(&mut data, cw, ch, x0, y0);
     // write a PPM picture (no image library needed) and let tesseract read it
     let mut ppm = format!("P6\n{cw} {ch}\n255\n").into_bytes();
     ppm.reserve((cw * ch * 3) as usize);
-    for p in img.data.chunks_exact(4).take((cw * ch) as usize) {
+    for p in data.chunks_exact(4).take((cw * ch) as usize) {
         ppm.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     let path = std::env::temp_dir().join(format!("finals-data-scan-{}.ppm", std::process::id()));
@@ -946,6 +1005,22 @@ mod tests {
         assert_eq!(ue_key_to_vk("F5"), Some(0x74));
         assert_eq!(ue_key_to_vk("ThumbMouseButton2"), Some(0x06));
         assert_eq!(ue_key_to_vk("Gamepad_FaceButton_Bottom"), None);
+    }
+
+    #[test]
+    fn own_windows_are_blanked_out_of_the_picture() {
+        *crate::overlay::OWN_RECTS.lock().unwrap() = [None, Some((110, 210, 20, 10))];
+        let (w, h) = (40, 30);
+        let mut px = vec![200u8; (w * h * 4) as usize];
+        // the picture starts at screen position (100, 200): the panel covers x 10..30, y 10..20 in it
+        mask_own_windows(&mut px, w, h, 100, 200);
+        let at = |x: i32, y: i32| px[((y * w + x) * 4) as usize];
+        assert_eq!(at(10, 10), 0);
+        assert_eq!(at(29, 19), 0);
+        assert_eq!(at(9, 10), 200);
+        assert_eq!(at(30, 19), 200);
+        assert_eq!(at(15, 20), 200);
+        *crate::overlay::OWN_RECTS.lock().unwrap() = [None, None];
     }
 
     #[test]

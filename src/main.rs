@@ -418,7 +418,7 @@ impl App {
                         {"name":"Another#4321","rank":311,"league":"","leagueName":"","score":5005,"unit":"points","board":"Blast Off","best":true,"also":"","club":"","me":false,"more":0}],
                         "note":"Test: this is how lobby ranks shows a lobby."});
                     if let Some(o) = &mut self.panel {
-                        o.panel(&p, &s);
+                        o.panel(&p, &s, false);
                     }
                 }
                 "sound" => {
@@ -778,7 +778,12 @@ fn main() {
                 app.ensure_overlay(target, overlay::Kind::Panel);
                 let s = app.s.clone();
                 if let Some(o) = &mut app.panel {
-                    o.panel(&p, &s);
+                    o.panel(&p, &s, true);
+                }
+            }
+            Event::UserEvent(UserEvent::Scan(scan::ScanOut::PanelHide)) => {
+                if let Some(o) = &mut app.panel {
+                    o.panel_hide();
                 }
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Note(n))) => {

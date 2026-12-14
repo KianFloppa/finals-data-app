@@ -51,8 +51,10 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
 #panel.x-center { left: 0; right: 0; margin-left: auto; margin-right: auto; }
 #panel.y-top { top: calc(18px + var(--t, 0px)); } #panel.y-bottom { bottom: calc(18px + var(--pb, 0px)); }
 #panel.y-mid { top: 0; bottom: 0; margin-top: auto; margin-bottom: auto; height: max-content; }
-#panel.show { display: block; animation: pfade .25s ease-out both; }
-@keyframes pfade { from { opacity: 0; } to { opacity: 1; } }
+#panel.show { display: block; animation: pin .2s cubic-bezier(.2, .8, .3, 1) both; }
+#panel.show.out { animation: pout .28s ease-in forwards; }
+@keyframes pin { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes pout { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(10px); } }
 #panel h3 { margin: 0 0 8px; font: 800 18px/1 B, sans-serif; letter-spacing: .04em; }
 .pr { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid #24242c; }
 .pr img, .pr .ph { width: 30px; height: 30px; flex: none; }
@@ -85,6 +87,12 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function fmt(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
   function idle() { if (live <= 0 && !panel.classList.contains("show")) { live = 0; try { window.ipc.postMessage("idle"); } catch (e) {} } }
+  function panelHide() {
+    clearTimeout(pTimer);
+    if (!panel.classList.contains("show") || panel.classList.contains("out")) return;
+    panel.classList.add("out");
+    pTimer = setTimeout(function () { panel.classList.remove("show", "out"); idle(); }, 290);
+  }
   function play(name, vol) { if (!name || !S[name]) return; try { var a = new Audio(S[name]); a.volume = Math.max(0, Math.min(1, vol)); a.play().catch(function () {}); } catch (e) {} }
   function countUp(node, from, to) {
     var t0 = performance.now(), d = 1100;
@@ -124,8 +132,10 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
     panel: function (p, o) {
       document.body.style.zoom = (o.scale || 100) / 100;
       var pos = o.pos || (o.side === "right" ? "right" : "bottom-left");
+      // already showing (a newer reading): swap the rows without fading again
+      var up = panel.classList.contains("show") && !panel.classList.contains("out");
       panel.className = (/right/.test(pos) ? "x-right" : /center/.test(pos) ? "x-center" : "x-left") + " " +
-        (/^top/.test(pos) ? "y-top" : /^bottom/.test(pos) ? "y-bottom" : "y-mid") + " look-" + (o.look || "full");
+        (/^top/.test(pos) ? "y-top" : /^bottom/.test(pos) ? "y-bottom" : "y-mid") + " look-" + (o.look || "full") + (up ? " show" : "");
       panel.textContent = "";
       panel.appendChild(el("h3", null, p.title || "LOBBY RANKS"));
       (p.players || []).forEach(function (r) {
@@ -142,8 +152,10 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
       panel.appendChild(el("div", "pnote", p.note || "Only players in the ranked top 10,000 can show up."));
       panel.classList.add("show");
       clearTimeout(pTimer);
-      pTimer = setTimeout(function () { panel.classList.remove("show"); idle(); }, Math.max(3, o.seconds || 7) * 1000);
+      // held: the app says when the key is let go (60 s is only a safety net); otherwise the pop-up time
+      pTimer = setTimeout(panelHide, o.hold ? 60000 : Math.max(3, o.seconds || 7) * 1000);
     },
+    panelHide: function () { panelHide(); },
     sound: function (name, vol) { play(name, vol / 100); },
     setCustom: function (which, url) { if (url && /^data:audio\//.test(url)) S["custom_" + which] = url; else delete S["custom_" + which]; }
   };

@@ -1,7 +1,8 @@
 //! Stream overlay for OBS: a tiny web server on this computer only (127.0.0.1:47392, never the network).
 //!
 //! - `/state.json`: what the overlay shows (rank, session numbers, the last rank change), from the rank watcher.
-//! - `/overlay/...`, `/fonts/...`, `/img/leagues/...`: the overlay page itself. It is the FINALS DATA site's own
+//! - `/overlay/...`, `/fonts/...`, `/img/leagues/...`: the overlay page itself; `/data/board-stats.json`: every
+//!   board's cut-offs for the goal bar (1.0.18). It is the FINALS DATA site's own
 //!   overlay (site/overlay/w/), fetched from thefinals-data.pages.dev and kept in memory and on disk, so the app
 //!   reuses the site's code and keeps working offline. On 127.0.0.1 the page reads /state.json instead of the API.
 //!
@@ -25,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47_392;
-const ALLOWED: &[&str] = &["/overlay/", "/fonts/", "/img/leagues/"];
+const ALLOWED: &[&str] = &["/overlay/", "/fonts/", "/img/leagues/", "/data/board-stats.json"];
 
 type Cache = Arc<Mutex<HashMap<String, (Instant, String, Vec<u8>)>>>;
 

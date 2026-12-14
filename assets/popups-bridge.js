@@ -44,6 +44,7 @@
     es = new EventSource("/events?w=" + innerWidth + "&h=" + innerHeight);
     es.addEventListener("toast", read(onToast));
     es.addEventListener("panel", read(onPanel));
+    es.addEventListener("panelhide", function () { if (fd.panelHide) fd.panelHide(); });
     // the browser retries on its own after a dropped connection; when the app answered with an error (closed, or
     // the stream overlay switched off) it gives up, so try again a bit later
     es.onerror = function () { if (es.readyState === 2) { es = null; setTimeout(connect, 5000); } };

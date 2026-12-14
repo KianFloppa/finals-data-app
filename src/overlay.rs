@@ -16,6 +16,14 @@ use crate::settings::Settings;
 /// How far above the screen's bottom edge a bottom panel ends (clear of the health bar), in screen pixels at 100%.
 pub const PANEL_BOTTOM: f64 = 110.0;
 
+/// Where the app's own windows are on the screen while they show (screen pixels: x, y, width, height), so the
+/// scoreboard reader blanks them out of its picture and never reads its own panel or pop-ups.
+pub static OWN_RECTS: std::sync::Mutex<[Option<(i32, i32, i32, i32)>; 2]> = std::sync::Mutex::new([None, None]);
+
+fn slot(kind: Kind) -> usize {
+    if kind == Kind::Toast { 0 } else { 1 }
+}
+
 /// The lobby ranks panel is on screen (the scoreboard reader waits until it is gone, so it never reads it).
 pub static PANEL_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -191,6 +199,7 @@ impl Overlay {
         };
         self.window.set_inner_size(PhysicalSize::new(w, h));
         self.window.set_outer_position(PhysicalPosition::new(x, y));
+        OWN_RECTS.lock().unwrap()[slot(self.kind)] = Some((x as i32, y as i32, w as i32, h as i32));
     }
 
     pub fn toast(&mut self, t: &Value, s: &Settings) {
@@ -201,8 +210,10 @@ impl Overlay {
         self.show(s);
     }
 
-    pub fn panel(&mut self, p: &Value, s: &Settings) {
-        let o = json!({"pos": s.scan_pos, "look": s.scan_look, "scale": s.scan_scale, "seconds": s.seconds.max(6)});
+    /// `hold`: the panel stays while the scoreboard key is held and fades out when it is let go (the reader says
+    /// when); otherwise (the test button) it fades out after the pop-up time.
+    pub fn panel(&mut self, p: &Value, s: &Settings, hold: bool) {
+        let o = json!({"pos": s.scan_pos, "look": s.scan_look, "scale": s.scan_scale, "seconds": s.seconds.max(6), "hold": hold});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
         crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen()}));
         self.show(s);
@@ -218,6 +229,14 @@ impl Overlay {
             }
             None => json!(null),
         }
+    }
+
+    /// The scoreboard key was let go: fade the panel out (the window hides itself when the fade is done).
+    pub fn panel_hide(&mut self) {
+        if self.visible {
+            let _ = self.webview.evaluate_script("window.fd && fd.panelHide && fd.panelHide()");
+        }
+        crate::stream::mirror("panelhide", &json!({}));
     }
 
     /// Hands the player's own sound files (if any) to the overlay page.
@@ -245,6 +264,7 @@ impl Overlay {
 
     pub fn hide(&mut self) {
         self.visible = false;
+        OWN_RECTS.lock().unwrap()[slot(self.kind)] = None;
         if self.kind == Kind::Panel {
             PANEL_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         }

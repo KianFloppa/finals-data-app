@@ -45,6 +45,9 @@ Written in Rust.
   read in the background (about 0.5 MB each, every 20 minutes, only while the game runs and lobby ranks is on). Only whole Embark IDs (name and
   #1234) count, only on a real match scoreboard; the key comes from the game's own key bindings file (Tab if unchanged,
   Windows). Every reading is written to the log, and a problem shows as a pop-up. It works while pop-ups are paused.
+  Since 1.0.18 the panel follows the key: it fades in when the key goes down (the last reading of the match at once,
+  a newer one right after, at most every 4 s) and fades out when the key is let go. The app's own windows are blanked
+  out of the screen picture, so it never reads its own panel or pop-ups.
   Text recognition returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back
   together by their position on the screen. The last reading's text stays in `lobby-ranks-last.txt` next to the log
   (this computer only, replaced on every reading) so a misread can be checked.
@@ -141,7 +144,7 @@ cargo test
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update (at start before any window, then every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
-| `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files (cached), your sounds |
+| `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files and board cut-offs (cached), your sounds |
 | `src/signals.rs` | match signals while the game runs (long-lived UDP ports of the game, save file writes), written to the log |
 | `assets/popups-bridge.js` | the part of `/popups` that receives the pushed pop-ups and draws them at the screen's size |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
