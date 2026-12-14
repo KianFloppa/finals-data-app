@@ -4,6 +4,7 @@ FINALS DATA for PC (Rust, Windows + Linux). Public, MIT. Read README.md first.
 - This repo is the source of truth for the app. The download files live in the private `KianFloppa/thefinals-data` repo
   under `site/app/`: `OUT=../thefinals-data/site/app ./release.sh "notes"`, then commit and push that repo (git pull first).
 - Bump `version` in Cargo.toml and FILEVERSION/PRODUCTVERSION in assets/app.rc with every release.
+- With every release add a plain-words entry to `site/data/app-changelog.json` in the thefinals-data repo (shown on /updates/app/).
 - Build and test in the cloud only (cargo-xwin for Windows, cargo-zigbuild for Linux, Xvfb for runs), never on Kian's PC.
 - No emoji or symbol glyphs in any UI text. Outside text (names, server answers) only as plain text (textContent).
 - The app must never touch the game: no injection, no memory reading, no input hooks. Keep the anti-cheat table in README.md true.
