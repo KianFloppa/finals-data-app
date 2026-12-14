@@ -17,6 +17,7 @@ mod net;
 mod overlay;
 mod scan;
 mod settings;
+mod signals;
 mod stream;
 mod system;
 mod update;

@@ -1,6 +1,6 @@
 [package]
 name = "finals-data"
-version = "1.0.9"
+version = "1.0.10"
 description = "FINALS DATA for PC: the FINALS DATA site as an app, with a live rank overlay for THE FINALS"
 authors = ["KianFloppa"]
 license = "MIT"
@@ -28,7 +28,7 @@ global-hotkey = "0.11.0"
 windows = { version = "0.62", features = [
   "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr",
   "Security_Cryptography", "Storage_Streams",
-  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_ProcessStatus", "Win32_System_WinRT",
 ] }

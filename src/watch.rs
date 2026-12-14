@@ -160,6 +160,9 @@ pub struct Watcher {
     error: String,
     last_fetch: u64,
     hello_pending: bool,
+    /// all of the game's processes (the game and its launcher), and the match signals they give (1.0.10)
+    game_pids: Vec<u32>,
+    probe: crate::signals::Probe,
     show_pending: bool,
     /// Look the name up once (at start and when it changes), even with the game closed.
     lookup_pending: bool,
@@ -178,7 +181,7 @@ impl Watcher {
         let s_player_empty = { let e = s.player.trim().is_empty(); move || e };
         Watcher {
             s, rx, out, cache, boards: HashMap::new(), order: vec![], game: None, game_checked: None, exited: None,
-            discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false,
+            discovered: None, error: String::new(), last_fetch: 0, hello_pending: false, show_pending: false, game_pids: vec![], probe: Default::default(),
             lookup_pending: !s_player_empty(), looking: false, resolved: None, ambiguous: false,
             stream, change_id: 0, last_change: Value::Null, ruby_cut: None,
         }
@@ -254,10 +257,11 @@ impl Watcher {
         // the game check costs about a millisecond; every 10 seconds is plenty
         if self.game_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             self.game_checked = Some(Instant::now());
-            let pid = crate::system::game_pid();
+            self.game_pids = crate::system::game_pids();
+            let pid = self.game_pids.first().copied();
             match (self.game, pid) {
                 (None, Some(_)) => {
-                    crate::log::log("THE FINALS detected");
+                    crate::log::log(format!("THE FINALS detected ({} game processes)", self.game_pids.len()));
                     self.exited = None;
                     self.hello_pending = self.s.hello;
                     if self.s.detect_toast && self.s.overlay && !self.s.paused {
@@ -284,11 +288,15 @@ impl Watcher {
                 (Some(_), None) => {
                     crate::log::log("THE FINALS closed");
                     self.game = None;
+                    self.probe.reset();
                     self.exited = Some(Instant::now());
                     self.status();
                 }
                 _ => self.game = pid,
             }
+        }
+        if self.game.is_some() {
+            self.probe.tick(&self.game_pids);
         }
         if !self.active() {
             if self.exited.is_some_and(|t| t.elapsed() >= AFTER_EXIT) {
@@ -449,12 +457,28 @@ impl Watcher {
             }
             let label = t.info.label();
             let (unit, ranked) = (t.unit.clone(), t.info.ranked());
+            // after a second change in the same session, the pop-up also says where the whole session stands
+            let sess_line = match (&t.start, &new, &old) {
+                (Some(Some(a)), Some(b), Some(o)) if o.score != a.score || o.rank != a.rank => Some(format!(
+                    "This session: {} {}, #{} to #{}",
+                    signed(b.score - a.score),
+                    unit,
+                    num(a.rank as i64),
+                    num(b.rank as i64)
+                )),
+                _ => None,
+            };
             t.now = new.clone();
             let muted = self.s.muted.iter().any(|m| m.eq_ignore_ascii_case(&label));
             if !self.s.paused && self.s.overlay && !muted {
                 let o = old.map(|x| (x.rank, x.score, x.league));
                 let n = new.map(|x| (x.rank, x.score, x.league));
-                if let Some(toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
+                if let Some(mut toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
+                    if let (Some(l), Some(lines)) = (sess_line, toast["lines"].as_array_mut()) {
+                        if lines.len() < 3 {
+                            lines.push(json!(l));
+                        }
+                    }
                     (self.out)(Out::Toast(toast));
                 }
             }

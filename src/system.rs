@@ -3,12 +3,23 @@
 //! Nothing here touches the game: it only looks at the process list and the keyboard state,
 //! like a voice chat's push-to-talk key does.
 
-/// THE FINALS' process (the game's project name was "Discovery"). Same name under Proton on Linux.
-pub const GAME_EXE: &str = "discovery.exe";
+/// THE FINALS' program (the game's project name was "Discovery"). Since late 2026 the game itself runs as
+/// `Discovery\Binaries\Win64\Discovery-e.exe` or `Discovery-d.exe`; `Discovery.exe` in the main folder is the
+/// launcher. Any of them counts. Same names under Proton on Linux.
+pub fn is_game_exe(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.rsplit(['/', '\\']).next().unwrap_or(&n);
+    n == "discovery.exe" || (n.starts_with("discovery-") && n.ends_with(".exe") && n.len() <= 28)
+}
+
+/// The launcher stays small; when both run, the game itself is the one to watch (its window is the game).
+fn is_launcher(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("discovery.exe")
+}
 
 #[cfg(windows)]
 mod imp {
-    use super::GAME_EXE;
+    use super::{is_game_exe, is_launcher};
     use windows::Win32::Foundation::{CloseHandle, HWND};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -17,27 +28,34 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     use windows::core::{HSTRING, PCWSTR, w};
 
-    pub fn game_pid() -> Option<u32> {
+    /// Every running program: (process id, file name). About a millisecond.
+    fn processes() -> Vec<(u32, String)> {
+        let mut out = vec![];
         unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
             let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut found = None;
             if Process32FirstW(snap, &mut e).is_ok() {
                 loop {
                     let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                    let name = String::from_utf16_lossy(&e.szExeFile[..len]);
-                    if name.eq_ignore_ascii_case(GAME_EXE) {
-                        found = Some(e.th32ProcessID);
-                        break;
-                    }
+                    out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
                     if Process32NextW(snap, &mut e).is_err() {
                         break;
                     }
                 }
             }
             let _ = CloseHandle(snap);
-            found
         }
+        out
+    }
+
+    pub fn game_pids() -> Vec<u32> {
+        let mut found: Vec<(u32, String)> = processes().into_iter().filter(|(_, n)| is_game_exe(n)).collect();
+        found.sort_by_key(|(_, n)| is_launcher(n)); // the game itself first, the launcher last
+        found.into_iter().map(|(p, _)| p).collect()
+    }
+
+    pub fn game_pid() -> Option<u32> {
+        game_pids().into_iter().next()
     }
 
     pub fn game_in_front(pid: u32) -> bool {
@@ -48,7 +66,7 @@ mod imp {
             }
             let mut p = 0u32;
             GetWindowThreadProcessId(h, Some(&mut p));
-            p == pid
+            p == pid || (p != 0 && processes().iter().any(|(id, n)| *id == p && is_game_exe(n)))
         }
     }
 
@@ -87,28 +105,36 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::GAME_EXE;
+    use super::{is_game_exe, is_launcher};
     use std::sync::OnceLock;
     use x11rb::protocol::xproto::ConnectionExt;
     use x11rb::rust_connection::RustConnection;
 
-    pub fn game_pid() -> Option<u32> {
-        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+    pub fn game_pids() -> Vec<u32> {
+        let mut found: Vec<(u32, bool)> = vec![];
+        let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+        for e in dir.flatten() {
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
             let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
-            if comm.trim().eq_ignore_ascii_case(GAME_EXE) {
-                return Some(pid);
+            if is_game_exe(&comm) {
+                found.push((pid, is_launcher(&comm)));
+                continue;
             }
             // Proton sometimes shows the loader in "comm"; the command line still names the exe
             if comm.contains("wine") || comm.contains("preloader") {
                 let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-                let cmd = String::from_utf8_lossy(&cmd).to_lowercase();
-                if cmd.split('\0').next().is_some_and(|a| a.ends_with(GAME_EXE)) {
-                    return Some(pid);
+                let cmd = String::from_utf8_lossy(&cmd).to_string();
+                if let Some(a) = cmd.split('\0').next().filter(|a| is_game_exe(a)) {
+                    found.push((pid, is_launcher(a.rsplit(['/', '\\']).next().unwrap_or(a))));
                 }
             }
         }
-        None
+        found.sort_by_key(|&(_, l)| l);
+        found.into_iter().map(|(p, _)| p).collect()
+    }
+
+    pub fn game_pid() -> Option<u32> {
+        game_pids().into_iter().next()
     }
 
     fn x11() -> Option<&'static (RustConnection, usize)> {
@@ -202,5 +228,23 @@ pub fn open_path(p: &std::path::Path) {
 pub fn open_link(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") {
         open_url(url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_game_exe, is_launcher};
+
+    #[test]
+    fn every_game_program_name_counts() {
+        for n in ["Discovery.exe", "discovery.exe", "Discovery-e.exe", "Discovery-d.exe", "DISCOVERY-E.EXE",
+                  "Discovery-Win64-Shipping.exe", "C:\\Games\\The Finals\\Discovery\\Binaries\\Win64\\Discovery-e.exe",
+                  "Z:/home/u/.steam/steamapps/common/The Finals/Discovery.exe", "Discovery-e.exe\n"] {
+            assert!(is_game_exe(n), "{n}");
+        }
+        for n in ["WD Discovery.exe", "discovery", "Discovery-e.dll", "notdiscovery.exe", "Discovery-e.exe.bak", ""] {
+            assert!(!is_game_exe(n), "{n}");
+        }
+        assert!(is_launcher("Discovery.exe") && !is_launcher("Discovery-e.exe"));
     }
 }

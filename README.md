@@ -76,7 +76,8 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Read or write game memory | No |
 | Hook DirectX, Vulkan or OpenGL | No |
 | Hook keyboard or mouse input (low-level hooks) | No. The rank hotkey (Ctrl+Shift+F9) uses the normal `RegisterHotKey` API (XGrabKey on Linux) |
-| Open a handle to the game process | No. It only checks the process list for `Discovery.exe` (THE FINALS), like a launcher does |
+| Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
+| Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
@@ -119,7 +120,7 @@ cargo test
   so it is one exe without DLLs.
 - Linux: `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.35`, so one file runs on older distributions too.
 - Debug builds can show a local copy of the site (`FD_SITE=http://127.0.0.1:8765`), open a page first (`FD_PATH=/app/`)
-  and show test pop-ups (`FD_DEMO=1`). Under `Xvfb`, a program named `Discovery.exe` (a copy of `sleep`) acts as the game.
+  and show test pop-ups (`FD_DEMO=1`). Under `Xvfb`, a program named `Discovery-e.exe` (a copy of `sleep`, or of python3 with `PYTHONHOME` set when it should open ports) acts as the game.
 
 | File | What |
 |---|---|
@@ -132,6 +133,7 @@ cargo test
 | `src/update.rs` | self-update (checks every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
 | `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files (cached), your sounds |
+| `src/signals.rs` | match signals while the game runs (long-lived UDP ports of the game, save file writes), written to the log |
 | `assets/popups-bridge.js` | the part of `/popups` that receives the pushed pop-ups and draws them at the screen's size |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
