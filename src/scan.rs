@@ -510,22 +510,34 @@ fn mode_boards(ranked: &Board) -> Vec<embark::BoardInfo> {
     ranked.live.iter().filter(|b| is_mode_board(b, ranked.info.season)).cloned().collect()
 }
 
-/// Auto: the board most players on this scoreboard are on (at least 2). Matchmaking puts players of one mode
-/// together, so that is the mode being played (a real TDM lobby, 2026-12-14: 5 on Team Deathmatch, 4 on Blast Off,
-/// 1 on Ranked). A tie goes to the mode of the player's own last rank change, then Ranked. Fewer than 2 anywhere:
-/// the last rank change, else Ranked. Pure, so it is unit tested.
-pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> String {
-    let most = hits.iter().map(|h| h.players.len()).max().unwrap_or(0);
-    if most < 2 {
-        return last.filter(|l| !l.is_empty()).unwrap_or("Ranked").to_string();
+/// Auto: the board most players on this scoreboard are on. Matchmaking puts players of one mode together, so that
+/// is the mode being played (a real TDM lobby, 2026-12-14: 5 on Team Deathmatch, 4 on Blast Off, 1 on Ranked).
+/// It counts as sure with at least 3 players on that board, or a lead of 2 over the next one. A thin lead (a TDM
+/// lobby of 2026-12-14 read 2 on Blast Off, 1 on TDM and showed Blast Off) is not sure: then the mode of the
+/// player's own last rank change wins if anyone here is on it, else the leader, marked as a guess. A tie goes to
+/// the last rank change, then Ranked. Nobody anywhere: the last rank change, else Ranked. Pure, so it is unit tested.
+/// Returns the board and whether it is sure.
+pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> (String, bool) {
+    let last = last.filter(|l| !l.is_empty());
+    let mut counts: Vec<(usize, &BoardHits)> = hits.iter().map(|h| (h.players.len(), h)).collect();
+    counts.sort_by(|a, b| b.0.cmp(&a.0));
+    let most = counts.first().map(|c| c.0).unwrap_or(0);
+    let next = counts.get(1).map(|c| c.0).unwrap_or(0);
+    if most == 0 {
+        return (last.unwrap_or("Ranked").to_string(), false);
     }
-    let tied: Vec<&BoardHits> = hits.iter().filter(|h| h.players.len() == most).collect();
-    tied.iter()
-        .find(|h| last.is_some_and(|l| h.label.eq_ignore_ascii_case(l)))
-        .or_else(|| tied.iter().find(|h| h.ranked))
-        .unwrap_or(&tied[0])
-        .label
-        .clone()
+    let is_last = |h: &BoardHits| last.is_some_and(|l| h.label.eq_ignore_ascii_case(l));
+    let tied: Vec<&BoardHits> = counts.iter().filter(|c| c.0 == most).map(|c| c.1).collect();
+    let leader = tied.iter().find(|h| is_last(h)).or_else(|| tied.iter().find(|h| h.ranked)).unwrap_or(&tied[0]);
+    let sure = tied.len() == 1 && (most >= 3 || most >= next + 2);
+    if sure {
+        return (leader.label.clone(), true);
+    }
+    // thin lead or tie: the player's own last mode, if anyone on this scoreboard is on that board
+    if let Some(h) = hits.iter().find(|h| is_last(h) && !h.players.is_empty()) {
+        return (h.label.clone(), tied.len() > 1 && is_last(leader));
+    }
+    (leader.label.clone(), false)
 }
 
 fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache) {
@@ -766,10 +778,11 @@ fn reading(lines: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board
     // which mode: the setting, or (auto) the board most players here are on
     let auto = lobby_board.eq_ignore_ascii_case("auto");
     let chosen = match lobby_board.to_lowercase().as_str() {
-        "auto" => auto_board(&hits, last_change),
+        "auto" => auto_board(&hits, last_change).0,
         "ranked" => "Ranked".to_string(),
         _ => lobby_board.to_string(),
     };
+    let sure = !auto || auto_board(&hits, last_change).1;
     let players = lobby_panel(&hits, &chosen, lobby_best);
     let log = format!(
         "{} player IDs, own ID {}, {} ranked, {} on any board ({} boards), mode {chosen}{}",
@@ -781,14 +794,20 @@ fn reading(lines: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board
         if auto { " (auto)" } else { "" }
     );
     let panel = scan.is_scoreboard().then(|| {
-        let how = if auto { format!("{chosen}, the mode most of them are on") } else { chosen.clone() };
+        let how = if !auto {
+            chosen.clone()
+        } else if sure {
+            format!("{chosen}, the mode most of them are on")
+        } else {
+            format!("{chosen} is a guess: too few of them on one mode board")
+        };
         let note = if lobby_best {
             format!("Read {} players. {how}, or their best other mode. Only top 10,000 players show up.", scan.ids)
         } else {
             format!("Read {} players. {how} only. Only top 10,000 players show up.", scan.ids)
         };
         json!({"players": players, "read": scan.ids, "note": note,
-            "title": format!("LOBBY: {}", chosen.to_uppercase()), "chosen": chosen,
+            "title": format!("LOBBY: {}{}", chosen.to_uppercase(), if sure { "" } else { "?" }), "chosen": chosen,
             "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })})
     });
     Reading { panel, ids: scan.ids, log }
@@ -1173,14 +1192,18 @@ mod tests {
             ]
         };
         // the lobby of 2026-12-14: 5 on TDM, 4 on Blast Off, 1 on Ranked
-        assert_eq!(auto_board(&hits(1, 5, 4), None), "Team Deathmatch");
-        assert_eq!(auto_board(&hits(1, 5, 4), Some("Ranked")), "Team Deathmatch");
+        assert_eq!(auto_board(&hits(1, 5, 4), None), ("Team Deathmatch".into(), true));
+        assert_eq!(auto_board(&hits(1, 5, 4), Some("Ranked")), ("Team Deathmatch".into(), true));
+        // the TDM lobby of 2026-12-14 that read 2 on Blast Off, 1 on TDM: thin lead, own last mode wins
+        assert_eq!(auto_board(&hits(0, 1, 2), Some("Team Deathmatch")), ("Team Deathmatch".into(), false));
+        assert_eq!(auto_board(&hits(0, 1, 2), None), ("Blast Off".into(), false));
+        assert_eq!(auto_board(&hits(0, 0, 2), None), ("Blast Off".into(), true));
         // a tie: the player's own last mode, then Ranked
-        assert_eq!(auto_board(&hits(3, 3, 3), Some("Blast Off")), "Blast Off");
-        assert_eq!(auto_board(&hits(3, 3, 1), None), "Ranked");
-        // too few to tell
-        assert_eq!(auto_board(&hits(1, 1, 0), Some("Team Deathmatch")), "Team Deathmatch");
-        assert_eq!(auto_board(&hits(0, 1, 0), None), "Ranked");
+        assert_eq!(auto_board(&hits(3, 3, 3), Some("Blast Off")).0, "Blast Off");
+        assert_eq!(auto_board(&hits(3, 3, 1), None).0, "Ranked");
+        // nobody found
+        assert_eq!(auto_board(&hits(0, 0, 0), Some("Team Deathmatch")), ("Team Deathmatch".into(), false));
+        assert_eq!(auto_board(&hits(0, 0, 0), None), ("Ranked".into(), false));
     }
 
     #[test]
