@@ -253,6 +253,7 @@ impl App {
             }
         if let Some(t) = &self.tray {
             t.pause.set_checked(new.paused);
+            let _ = t._icon.set_tooltip(Some(tray_tip(new.paused)));
         }
         self.s = new;
         self.sync_hotkey();
@@ -782,7 +783,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Note(n))) => {
                 // a problem with lobby ranks shows as a pop-up, once per problem, instead of only on the settings page
-                if n != app.scan_note && app.s.overlay && !app.s.paused {
+                if n != app.scan_note && app.s.overlay {
                     app.toast(target, &json!({"cls":"info","kicker":"LOBBY RANKS","big":"","side":"Could not read the scoreboard",
                         "lines":[n.clone()],"league":"","sound":""}));
                 }
@@ -859,6 +860,15 @@ fn main() {
     });
 }
 
+/// The tray icon's text: the version, and whether pop-ups are paused (easy to miss otherwise).
+fn tray_tip(paused: bool) -> String {
+    if paused {
+        format!("FINALS DATA {}: pop-ups paused", update::VERSION)
+    } else {
+        format!("FINALS DATA {}", update::VERSION)
+    }
+}
+
 fn make_tray() -> Option<TrayParts> {
     let open = MenuItem::new("Open FINALS DATA", true, None);
     let show = MenuItem::new("Show my rank now", true, None);
@@ -867,8 +877,10 @@ fn make_tray() -> Option<TrayParts> {
     let update = MenuItem::new(format!("Version {}: check for updates", update::VERSION), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
+    // Update and Pause are far apart (they used to sit next to each other and got mixed up)
     menu.append_items(&[
-        &open, &show, &settings, &PredefinedMenuItem::separator(), &pause, &update, &PredefinedMenuItem::separator(), &quit,
+        &open, &settings, &show, &PredefinedMenuItem::separator(), &update, &PredefinedMenuItem::separator(), &pause,
+        &PredefinedMenuItem::separator(), &quit,
     ])
     .ok()?;
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
@@ -876,7 +888,7 @@ fn make_tray() -> Option<TrayParts> {
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip(format!("FINALS DATA {}", update::VERSION))
+        .with_tooltip(tray_tip(Settings::load().paused))
         .with_icon(icon)
         .build()
         .ok()?;

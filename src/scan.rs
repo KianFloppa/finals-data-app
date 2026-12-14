@@ -295,7 +295,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
     loop {
         let (on, me) = {
             let s = settings.lock().unwrap();
-            (s.scanner && !s.paused, s.player.clone())
+            // holding the scoreboard key is a request, so lobby ranks works even while pop-ups are paused
+            (s.scanner, s.player.clone())
         };
         if !on {
             held = Duration::ZERO;
