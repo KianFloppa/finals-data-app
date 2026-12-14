@@ -154,7 +154,7 @@ impl App {
             return;
         }
         let window = match WindowBuilder::new()
-            .with_title("FINALS DATA for PC")
+            .with_title(format!("FINALS DATA for PC {}", update::VERSION))
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 860.0))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
@@ -748,7 +748,7 @@ fn main() {
                         }
                     }
                     if let Some(t) = &app.tray {
-                        t.update.set_text(format!("Update to version {}", info.version));
+                        t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
                     }
                     app.update = Some(info);
                     app.push_state();
@@ -760,13 +760,16 @@ fn main() {
                     Ok(Some(info)) => {
                         app.update_msg.clear();
                         if let Some(t) = &app.tray {
-                            t.update.set_text(format!("Update to version {}", info.version));
+                            t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
                         }
                         app.update = Some(info);
                         app.announced = None;
                         app.announce_update(target);
                     }
                     Ok(None) => {
+                        if let Some(t) = &app.tray {
+                            t.update.set_text(format!("Version {}: up to date", update::VERSION));
+                        }
                         app.update_msg = format!("You have the newest version ({}).", update::VERSION);
                         app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Up to date",
                             "lines":[format!("You have the newest version, {}", update::VERSION)],"league":"","sound":""}));
@@ -812,7 +815,7 @@ fn make_tray() -> Option<TrayParts> {
     let show = MenuItem::new("Show my rank now", true, None);
     let settings = MenuItem::new("Overlay settings", true, None);
     let pause = CheckMenuItem::new("Pause pop-ups", true, Settings::load().paused, None);
-    let update = MenuItem::new("Check for updates", true, None);
+    let update = MenuItem::new(format!("Version {}: check for updates", update::VERSION), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
     menu.append_items(&[
@@ -824,7 +827,7 @@ fn make_tray() -> Option<TrayParts> {
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("FINALS DATA")
+        .with_tooltip(format!("FINALS DATA {}", update::VERSION))
         .with_icon(icon)
         .build()
         .ok()?;
