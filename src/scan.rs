@@ -93,15 +93,43 @@ fn real_digits(s: &str) -> usize {
     s.chars().filter(|c| c.is_ascii_digit()).count()
 }
 
-/// The Embark IDs ("NAME#1234") in the text read from the screen, as (folded name, discriminator). A name may come
-/// with more than one guess (when the reader split it in two); the #1234 is what makes it an ID. Accepted forms:
-/// "NAME#1234", "NAME #1234", "NAME 1234" (the greyed "#" not read) and "NAME1234" (glued). Plain words, team names
-/// ("THE BIG SPLASH") and stats never count.
+/// What text recognition makes of the game's grey "#": German Windows reads it as "Ä", on the red team also as "$*"
+/// or "i*" (seen on a real scoreboard, 2026-12-14).
+fn is_hash(c: char) -> bool {
+    matches!(c, '#' | 'Ä' | 'ä' | 'À' | 'Á' | 'Â' | 'Ã' | 'Å' | '$' | '*' | '£' | '&' | '%' | '§')
+}
+
+/// The digits after the "#": as many as were read (the red team's grey digits are often cut short), 1 to 4.
+fn disc_after(rest: &str) -> Option<String> {
+    let rest = rest.trim_start_matches(is_hash);
+    let mut d = String::new();
+    for c in rest.chars() {
+        let x = match c {
+            '0'..='9' => c,
+            'o' | 'O' | 'D' | 'Q' => '0',
+            'l' | 'I' | 'i' | '|' | '!' => '1',
+            'S' | 's' => '5',
+            'B' => '8',
+            'Z' | 'z' => '2',
+            _ => break,
+        };
+        d.push(x);
+        if d.len() == 4 {
+            break;
+        }
+    }
+    (!d.is_empty()).then_some(d)
+}
+
+/// The Embark IDs ("NAME#1234") in the text read from the screen, as (folded name, number). The number has 4 digits,
+/// or fewer when the reader cut it short. A name may come with more than one guess. Accepted forms: "NAME#1234" with
+/// any of the characters the reader makes of the "#" (see is_hash), "NAME #1234", "NAME 1234" and "NAME1234".
+/// Plain words, team names ("THE BIG SPLASH"), money ("$20,000") and stats never count.
 pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     let add = |names: Vec<String>, d: String, out: &mut Vec<(String, String)>| {
         for name in names {
-            let n = norm(name.trim_end_matches(['#', '*']));
+            let n = norm(name.trim_end_matches(is_hash));
             if n.chars().count() >= 2 && n.chars().any(|c| c.is_alphabetic()) && !out.contains(&(n.clone(), d.clone())) {
                 out.push((n, d.clone()));
             }
@@ -110,7 +138,6 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
     for line in lines {
         let clean = strip_tags(line);
         let words: Vec<&str> = clean.split_whitespace().collect();
-        // the name before position j: the word itself, and the two words before it joined (a split name)
         let before = |j: usize| -> Vec<String> {
             let mut v = vec![];
             if j >= 1 {
@@ -122,21 +149,36 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
             v
         };
         for (j, w) in words.iter().enumerate() {
-            if let Some(i) = w.find('#') {
-                let tail = &w[i + 1..];
-                let Some(d) = digits(tail.get(..4).unwrap_or(tail)) else { continue };
-                if i > 0 {
-                    let mut names = vec![w[..i].to_string()];
+            // "NAME#1234" / "NAMEÄ1234" / "NAME$*0": the first "#"-like character after at least 2 name letters
+            let chars: Vec<(usize, char)> = w.char_indices().collect();
+            if let Some(&(bi, _)) = chars.iter().skip(2).find(|(_, c)| is_hash(*c)) {
+                let name = &w[..bi];
+                if let Some(d) = disc_after(&w[bi..]) {
+                    let mut names = vec![name.to_string()];
+                    // "NOTABLETREEi*2": a lower-case letter glued to the "#" in an upper-case name is part of the "#"
+                    let mut it = name.chars();
+                    if let Some(last) = it.next_back() {
+                        if last.is_lowercase() && it.clone().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase() || c == 'l') {
+                            names.push(it.as_str().to_string());
+                        }
+                    }
                     if j >= 1 {
-                        names.push(format!("{}{}", words[j - 1], &w[..i]));
+                        names.push(format!("{}{}", words[j - 1], name));
                     }
                     add(names, d, &mut out);
-                } else {
-                    add(before(j), d, &mut out);
+                    continue;
+                }
+            }
+            // "#1234" / "Ä1234" as its own piece after the name
+            if w.chars().next().is_some_and(is_hash) && j >= 1 {
+                if let Some(d) = disc_after(w) {
+                    if w.chars().filter(|c| c.is_ascii_digit()).count() >= 1 {
+                        add(before(j), d, &mut out);
+                    }
                 }
                 continue;
             }
-            // "1234" or "H1234" right after a name: the greyed "#" was not read
+            // "1234" or "H1234" right after a name: the "#" was not read
             let core = w.strip_prefix(['H', '*']).unwrap_or(w);
             if core.chars().count() == 4 && real_digits(core) >= 3 && j >= 1 && words[j - 1].chars().any(|c| c.is_alphabetic()) {
                 if let Some(d) = digits(core) {
@@ -145,11 +187,11 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
                 continue;
             }
             // "NAME1234": glued, the last 4 are digits and letters come before them
-            let chars: Vec<char> = w.chars().collect();
-            if chars.len() >= 6 && chars[chars.len() - 4..].iter().all(|c| c.is_ascii_digit()) {
-                let name: String = chars[..chars.len() - 4].iter().collect();
+            let cs: Vec<char> = w.chars().collect();
+            if cs.len() >= 6 && cs[cs.len() - 4..].iter().all(|c| c.is_ascii_digit()) {
+                let name: String = cs[..cs.len() - 4].iter().collect();
                 if name.chars().filter(|c| c.is_alphabetic()).count() >= 2 {
-                    let d: String = chars[chars.len() - 4..].iter().collect();
+                    let d: String = cs[cs.len() - 4..].iter().collect();
                     let mut names = vec![name.clone()];
                     if j >= 1 {
                         names.push(format!("{}{}", words[j - 1], name));
@@ -209,26 +251,43 @@ pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
         Some((norm(n), d.to_string()))
     };
     let me_id = split(me.trim());
-    let me_seen = me_id.as_ref().is_some_and(|m| ids.iter().any(|(n, d)| d == &m.1 && same_name(n, &m.0)));
+    // a cut-short number (1 to 3 digits read) fits when the real number starts with it and the name is exact
+    let fits = |n: &str, d: &str, rn: &str, rd: &str| -> bool {
+        if d.len() == 4 { d == rd && same_name(n, rn) } else { rd.starts_with(d) && n == rn }
+    };
+    let me_seen = me_id.as_ref().is_some_and(|m| ids.iter().any(|(n, d)| fits(n, d, &m.0, &m.1)));
     let mut by_disc: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        if let Some((_, d)) = split(&r.name) {
+        if let Some((n, d)) = split(&r.name) {
             by_disc.entry(d).or_default().push(i);
+            by_name.entry(n).or_default().push(i);
         }
     }
     let me_l = me.trim().to_lowercase();
     let mut seen: Vec<usize> = vec![];
     let mut out: Vec<(u32, Value)> = vec![];
     for (n, d) in &ids {
-        let Some(cands) = by_disc.get(d) else { continue };
-        let hit = cands
-            .iter()
-            .filter_map(|&i| {
-                let (rn, _) = split(&rows[i].name)?;
-                same_name(n, &rn).then(|| (edits(n, &rn), i))
-            })
-            .min();
-        let Some((_, best)) = hit else { continue };
+        let best = if d.len() == 4 {
+            let Some(cands) = by_disc.get(d) else { continue };
+            let hit = cands
+                .iter()
+                .filter_map(|&i| {
+                    let (rn, _) = split(&rows[i].name)?;
+                    same_name(n, &rn).then(|| (edits(n, &rn), i))
+                })
+                .min();
+            let Some((_, best)) = hit else { continue };
+            best
+        } else {
+            // only the start of the number was read: the exact name, and only if one ranked player fits
+            let Some(cands) = by_name.get(n) else { continue };
+            let fitting: Vec<usize> = cands.iter().copied().filter(|&i| split(&rows[i].name).is_some_and(|(_, rd)| rd.starts_with(d.as_str()))).collect();
+            if fitting.len() != 1 {
+                continue;
+            }
+            fitting[0]
+        };
         if seen.contains(&best) {
             continue;
         }
@@ -515,8 +574,17 @@ fn read_screen() -> Result<Vec<String>, String> {
         let buf = CryptographicBuffer::CreateFromByteArray(&px).map_err(|e| e.to_string())?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32)
             .map_err(|e| e.to_string())?;
-        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|_| "Windows text recognition is not installed for your language".to_string())?;
+        // English recognition reads the game's "#" best; German reads it as "Ä" (handled too). Use English when installed.
+        let english = ["en-US", "en-GB"].iter().find_map(|tag| {
+            let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(*tag)).ok()?;
+            OcrEngine::IsLanguageSupported(&lang).ok().filter(|ok| *ok)?;
+            OcrEngine::TryCreateFromLanguage(&lang).ok()
+        });
+        let engine = match english {
+            Some(e) => e,
+            None => OcrEngine::TryCreateFromUserProfileLanguages()
+                .map_err(|_| "Windows text recognition is not installed for your language".to_string())?,
+        };
         let result = engine.RecognizeAsync(&bitmap).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
         // every word with its place on the screen, then the rows put back together (see rows_from_words)
         let mut words = vec![];
@@ -660,6 +728,34 @@ mod tests {
             "L 1998FPS 1105 6 7 10 0", "THE BIG SPLASH $20,000"].iter().map(|s| s.to_string()).collect();
         let scan = match_lines(&rows_all, &[row(8880, "TheBigSplash#6897", "", 13)], "TTVKianFloppaYT#3972");
         assert!(scan.me_seen && scan.is_scoreboard() && scan.players.is_empty(), "ids {} me {}", scan.ids, scan.me_seen);
+    }
+
+    #[test]
+    fn the_real_german_windows_reading() {
+        // lobby-ranks-last.txt from a real match on German Windows, 2026-12-14 12:59 (the "#" read as "Ä", "$*", "i*")
+        let lines: Vec<String> = [
+            "o STANDARD155UE", "COMBAT SUPPORT OBJECTIVE", "FLOPP TTVKlANFLOPPAYTÄ3972 2,221 25", "M GOTCHASLlMÄ4021 394",
+            "THE KINGFISH L ZP01ASTÄ4194 9 1,242 60", "M MR.BUKKAKERÄ1334 9 1,003 50", "M TACTICALSTARÄ1080 601 85",
+            "ZI-IT MAITREYODA$*O 2,599 92", "M NOTABLETREEi*2 875", "VI", "THE LIVE WIRES L DARKS311D$*6 580", "$0",
+            "M JOKER1774Ä9 1,423", "CHOAS BAJOJAJOÄO 9 958 135",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = vec![
+            row(4000, "MaitreYoda#0115", "", 16),
+            row(7000, "NotableTree#2726", "", 14),
+            row(7100, "NotableTree#2999", "", 14), // same name, also starts with 2: cannot tell, so not shown
+            row(9000, "Joker1774#9811", "", 13),
+            row(5000, "Gotchaslim#4021", "", 15),
+            row(100, "TheKingfish#1111", "", 21), // team name, never a player
+        ];
+        let scan = match_lines(&lines, &rows, "TTVKianFloppaYT#3972");
+        let names: Vec<&str> = scan.players.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["MaitreYoda#0115", "Gotchaslim#4021", "Joker1774#9811"]);
+        assert!(scan.me_seen, "own ID read as TTVKlANFLOPPAYTÄ3972");
+        assert!(scan.is_scoreboard());
+        assert!(scan.ids >= 8, "{}", scan.ids);
     }
 
     #[test]
