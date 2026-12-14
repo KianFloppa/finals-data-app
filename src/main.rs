@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod embark;
+mod game_settings;
 mod net;
 mod overlay;
 mod scan;
@@ -375,6 +376,52 @@ impl App {
                 let _ = self.watch_tx.send(watch::Cmd::CheckNow);
             }
             "checkupdate" => self.check_update_now(),
+            "game" => {
+                // the "Game settings" tab: THE FINALS' own menu settings file
+                let op = v["op"].as_str().unwrap_or("get");
+                let result: Result<Option<bool>, String> = match op {
+                    "save" => v["values"].as_object().ok_or("nothing to save".to_string()).and_then(game_settings::save_values).map(Some),
+                    "lock" => game_settings::set_locked(v["on"].as_bool().unwrap_or(false)).map(|_| None),
+                    "savemine" => game_settings::save_mine().map(|_| None),
+                    "applymine" => game_settings::apply_mine().map(Some),
+                    "undo" => game_settings::undo().map(Some),
+                    "open" => {
+                        game_settings::open_folder();
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                };
+                let msg = match (op, &result) {
+                    (_, Err(e)) => e.clone(),
+                    ("save" | "applymine" | "undo", Ok(Some(true))) => "Saved. The game is running, so the file is locked until it closes; the new values apply on its next start.".into(),
+                    ("save" | "applymine" | "undo", Ok(_)) => "Saved. The new values apply the next time THE FINALS starts.".into(),
+                    ("savemine", Ok(_)) => "Saved as your settings. Put them back any time, for example after a patch resets them.".into(),
+                    ("lock", Ok(_)) => if v["on"].as_bool() == Some(true) { "Locked: the game can't overwrite these values.".into() } else { "Unlocked: the game saves its menu changes again.".into() },
+                    _ => String::new(),
+                };
+                let mut st = game_settings::state();
+                st["msg"] = json!(msg);
+                st["ok"] = json!(result.is_ok());
+                if let Some(m) = &self.main {
+                    let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.game && window.__fdApp.game({st})"));
+                }
+            }
+            "restore" => {
+                // a backup file or code from the site: every overlay setting in it, checked like any other change
+                if let Some(n) = v["s"].as_object() {
+                    let mut cur = serde_json::to_value(&self.s).unwrap_or_default();
+                    if let Some(c) = cur.as_object_mut() {
+                        for (k, val) in n {
+                            if c.contains_key(k) {
+                                c.insert(k.clone(), val.clone());
+                            }
+                        }
+                    }
+                    if let Ok(s) = serde_json::from_value::<Settings>(cur) {
+                        self.apply(s);
+                    }
+                }
+            }
             "reset" => {
                 // "keys": one section's settings; no keys: everything (the player name always stays)
                 let keys: Option<Vec<String>> =
@@ -607,6 +654,9 @@ fn main() {
                 app.push_state();
                 if closed_now && app.announce_later {
                     app.announce_update(target);
+                }
+                if closed_now {
+                    game_settings::auto_unlock();
                 }
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Panel(p))) => {

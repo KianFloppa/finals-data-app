@@ -1,0 +1,417 @@
+//! THE FINALS game settings ("Game settings" tab). The same editor as Floppa Boost
+//! (KianFloppa/floppa-boost, src/finals_settings.rs, the original: change it there first, then copy the
+//! `Kind` / `Def` / `defs()` / `Ini` parts here unchanged).
+//! Edits only the game's own menu settings file (GameUserSettings.ini): never Engine.ini, never the running
+//! game (it reads the file only when it starts). A backup is written before every save; "my settings" keeps
+//! the player's own values to put back after a patch resets them.
+
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+pub enum Kind {
+    /// 0 Low .. 3 Epic (the game's quality steps)
+    Level,
+    Bool,
+    /// typed number between min and max; `float` = written like the game does ("165.000000")
+    Number { min: f64, max: f64, float: bool },
+    /// 0 Fullscreen, 1 Borderless Fullscreen, 2 Windowed
+    Window,
+}
+
+pub struct Def {
+    pub section: &'static str,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub kind: Kind,
+    /// other keys the game keeps equal to this one
+    pub also: &'static [&'static str],
+}
+
+const SG: &str = "ScalabilityGroups";
+const EM: &str = "/Script/EmbarkUserSettings.EmbarkGameUserSettings";
+
+pub fn defs() -> Vec<Def> {
+    let lvl = |key, label| Def { section: SG, key, label, group: "Quality", kind: Kind::Level, also: &[] };
+    vec![
+        Def { section: EM, key: "FullscreenMode", label: "Window Mode", group: "Display", kind: Kind::Window, also: &["LastConfirmedFullscreenMode", "PreferredFullscreenMode"] },
+        Def { section: EM, key: "ResolutionSizeX", label: "Display width", group: "Display", kind: Kind::Number { min: 640.0, max: 7680.0, float: false }, also: &["LastUserConfirmedResolutionSizeX"] },
+        Def { section: EM, key: "ResolutionSizeY", label: "Display height", group: "Display", kind: Kind::Number { min: 360.0, max: 4320.0, float: false }, also: &["LastUserConfirmedResolutionSizeY"] },
+        Def { section: EM, key: "bUseVSync", label: "VSync", group: "Display", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "bAntiLag2Enabled", label: "AMD Anti-Lag 2", group: "Display", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "FrameRateLimit", label: "Frame Rate Limit (0 = no limit)", group: "Display", kind: Kind::Number { min: 0.0, max: 1000.0, float: true }, also: &[] },
+        Def { section: SG, key: "sg.ResolutionQuality", label: "Upscaled Resolution (%)", group: "Resolution scaling", kind: Kind::Number { min: 25.0, max: 100.0, float: false }, also: &[] },
+        lvl("sg.ViewDistanceQuality", "View Distance"),
+        lvl("sg.AntiAliasingQuality", "Anti-Aliasing"),
+        lvl("sg.ShadowQuality", "Shadows"),
+        lvl("sg.PostProcessQuality", "Post-Processing"),
+        lvl("sg.TextureQuality", "Texture"),
+        lvl("sg.EffectsQuality", "Effects"),
+        lvl("sg.ReflectionQuality", "Reflections"),
+        lvl("sg.FoliageQuality", "Foliage"),
+        lvl("sg.GlobalIlluminationQuality", "Global Illumination"),
+        lvl("sg.ShadingQuality", "Shading (hidden, not in the game's menu)"),
+        lvl("sg.LandscapeQuality", "Landscape (hidden, not in the game's menu)"),
+        Def { section: EM, key: "LensDistortionEnabled", label: "Lens distortion", group: "Quality", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "MotionBlurScale", label: "Motion blur strength (%)", group: "Quality", kind: Kind::Number { min: 0.0, max: 100.0, float: true }, also: &[] },
+        Def { section: "/script/engine.inputsettings", key: "bEnableMouseSmoothing", label: "Mouse smoothing", group: "Input", kind: Kind::Bool, also: &[] },
+        Def { section: "/script/engine.inputsettings", key: "bViewAccelerationEnabled", label: "View acceleration (hidden)", group: "Input", kind: Kind::Bool, also: &[] },
+        Def { section: "/script/engine.inputsettings", key: "bRawInputEnabled", label: "Raw mouse input (hidden, community report)", group: "Input", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "bIdleEnergySavingEnabled", label: "Idle Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "bInactiveWindowEnergySavingEnabled", label: "Inactive Window Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
+    ]
+}
+
+
+/// THE FINALS on Steam (also the Proton prefix name on Linux).
+const STEAM_APP: &str = "2073850";
+
+/// The settings file. Windows: %LOCALAPPDATA%. Linux: inside the Proton prefix of the Steam library THE FINALS is in.
+pub fn path() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(r"Discovery\Saved\Config\WindowsClient\GameUserSettings.ini");
+    }
+    let tail = "pfx/drive_c/users/steamuser/AppData/Local/Discovery/Saved/Config/WindowsClient/GameUserSettings.ini";
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut steams = vec![
+        home.join(".steam/steam"),
+        home.join(".local/share/Steam"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ];
+    // other Steam libraries (another drive) are listed in libraryfolders.vdf
+    for s in steams.clone() {
+        if let Ok(vdf) = std::fs::read_to_string(s.join("steamapps/libraryfolders.vdf")) {
+            for line in vdf.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("\"path\"") {
+                    let p = rest.trim().trim_matches('"').replace("\\\\", "/");
+                    if !p.is_empty() {
+                        steams.push(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+    }
+    let candidates: Vec<PathBuf> = steams.iter().map(|s| s.join("steamapps/compatdata").join(STEAM_APP).join(tail)).collect();
+    candidates.iter().find(|p| p.exists()).cloned().unwrap_or_else(|| candidates[0].clone())
+}
+
+fn data_dir() -> PathBuf {
+    crate::settings::config_dir().join("game-settings")
+}
+
+fn mine_path() -> PathBuf {
+    data_dir().join("my-settings.ini")
+}
+
+/// The file as lines, so everything we don't know stays exactly as it was.
+#[derive(Clone, Default)]
+pub struct Ini {
+    pub lines: Vec<String>,
+}
+
+impl Ini {
+    pub fn parse(text: &str) -> Ini {
+        Ini { lines: text.lines().map(|l| l.to_string()).collect() }
+    }
+    pub fn load(p: &std::path::Path) -> Option<Ini> {
+        std::fs::read_to_string(p).ok().map(|t| Ini::parse(t.trim_start_matches('\u{feff}')))
+    }
+    fn section_range(&self, section: &str) -> Option<(usize, usize)> {
+        let head = format!("[{}]", section.to_lowercase());
+        let start = self.lines.iter().position(|l| l.trim().to_lowercase() == head)?;
+        let end = self.lines[start + 1..].iter().position(|l| l.trim().starts_with('[')).map_or(self.lines.len(), |e| start + 1 + e);
+        Some((start, end))
+    }
+    pub fn get(&self, section: &str, key: &str) -> Option<String> {
+        let (s, e) = self.section_range(section)?;
+        self.lines[s + 1..e].iter().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim().eq_ignore_ascii_case(key)).then(|| v.trim().to_string())
+        })
+    }
+    pub fn set(&mut self, section: &str, key: &str, val: &str) {
+        let line = format!("{key}={val}");
+        match self.section_range(section) {
+            Some((s, e)) => {
+                if let Some(i) = (s + 1..e).find(|&i| self.lines[i].split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))) {
+                    self.lines[i] = line;
+                } else {
+                    // after the last non-empty line of the section
+                    let mut at = e;
+                    while at > s + 1 && self.lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    self.lines.insert(at, line);
+                }
+            }
+            None => {
+                self.lines.push(String::new());
+                self.lines.push(format!("[{section}]"));
+                self.lines.push(line);
+            }
+        }
+    }
+    pub fn text(&self) -> String {
+        let mut t = self.lines.join("\r\n");
+        t.push_str("\r\n");
+        t
+    }
+}
+
+/// value in the form the game writes
+pub fn format(d: &Def, v: f64) -> String {
+    match d.kind {
+        Kind::Number { float: true, .. } => format!("{v:.6}"),
+        Kind::Bool => if v != 0.0 { "True".into() } else { "False".into() },
+        _ => format!("{}", v.round() as i64),
+    }
+}
+
+pub fn value(d: &Def, raw: &str) -> Option<f64> {
+    match d.kind {
+        Kind::Bool => Some(if raw.eq_ignore_ascii_case("true") { 1.0 } else { 0.0 }),
+        _ => raw.parse().ok(),
+    }
+}
+
+/// (label, old value, new value) for every known setting that differs
+#[allow(dead_code)] // kept identical to Floppa Boost
+pub fn diff(cur: &Ini, want: &Ini) -> Vec<(&'static str, String, String)> {
+    defs()
+        .into_iter()
+        .filter_map(|d| {
+            let w = want.get(d.section, d.key)?;
+            let c = cur.get(d.section, d.key).unwrap_or_default();
+            (c != w).then_some((d.label, c, w))
+        })
+        .collect()
+}
+
+/// copies only the known settings from `from` into `into` (keeps the game's own version and cache lines)
+#[allow(dead_code)] // kept identical to Floppa Boost
+pub fn merge(into: &mut Ini, from: &Ini) {
+    for d in defs() {
+        if let Some(v) = from.get(d.section, d.key) {
+            into.set(d.section, d.key, &v);
+            for a in d.also {
+                into.set(d.section, a, &v);
+            }
+        }
+    }
+}
+
+
+pub fn is_locked() -> bool {
+    std::fs::metadata(path()).is_ok_and(|m| m.permissions().readonly())
+}
+
+/// Read-only on/off. Locked, the game can't overwrite the file when it closes (and can't save changes
+/// made in its own menu either).
+pub fn set_locked(on: bool) -> Result<(), String> {
+    let p = path();
+    let mut perm = std::fs::metadata(&p).map_err(|e| e.to_string())?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(on);
+    std::fs::set_permissions(&p, perm).map_err(|e| e.to_string())
+}
+
+fn running() -> bool {
+    crate::system::game_pid().is_some()
+}
+
+/// Writes the settings file after a backup of the current one (the very first is kept forever, plus the
+/// last 10). Returns true when the game was running: then the file is locked until the game closes, so it
+/// can't overwrite the new values, which apply on its next start.
+pub fn save(ini: &Ini) -> Result<bool, String> {
+    let run = running();
+    let p = path();
+    let dir = data_dir().join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if p.exists() {
+        let first = dir.join("GameUserSettings-original.ini");
+        if !first.exists() {
+            std::fs::copy(&p, &first).map_err(|e| format!("backup failed: {e}"))?;
+        }
+        let stamp = crate::watch::now_s();
+        std::fs::copy(&p, dir.join(format!("GameUserSettings-{stamp}.ini"))).map_err(|e| format!("backup failed: {e}"))?;
+        let mut old = backups();
+        while old.len() > 10 {
+            let _ = std::fs::remove_file(old.remove(0));
+        }
+    } else {
+        return Err("The settings file was not found. Start THE FINALS once, then try again.".into());
+    }
+    let was_locked = is_locked();
+    if was_locked {
+        set_locked(false)?;
+    }
+    let r = std::fs::write(&p, ini.text()).map_err(|e| e.to_string());
+    if was_locked || run {
+        set_locked(true)?;
+    }
+    if run {
+        let _ = std::fs::write(data_dir().join("lock-until-closed"), "1");
+    }
+    r.map(|_| run)
+}
+
+/// Removes a lock that a save during a match set, once the game is closed. True when it unlocked.
+pub fn auto_unlock() -> bool {
+    let flag = data_dir().join("lock-until-closed");
+    if !flag.exists() || running() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&flag);
+    is_locked() && set_locked(false).is_ok()
+}
+
+fn backups() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(data_dir().join("backups"))
+        .map(|r| r.flatten().map(|e| e.path()).filter(|p| !p.to_string_lossy().ends_with("original.ini")).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Everything the "Game settings" tab shows.
+pub fn state() -> Value {
+    let p = path();
+    let ini = Ini::load(&p);
+    let meta = std::fs::metadata(&p).ok();
+    let mine = Ini::load(&mine_path());
+    let values = |i: &Ini| -> serde_json::Map<String, Value> {
+        defs().iter().filter_map(|d| i.get(d.section, d.key).and_then(|r| value(d, &r)).map(|v| (d.key.to_string(), json!(v)))).collect()
+    };
+    let defs: Vec<Value> = defs()
+        .iter()
+        .map(|d| {
+            let (kind, min, max) = match d.kind {
+                Kind::Level => ("level", 0.0, 3.0),
+                Kind::Bool => ("bool", 0.0, 1.0),
+                Kind::Number { min, max, .. } => ("number", min, max),
+                Kind::Window => ("window", 0.0, 2.0),
+            };
+            json!({"key": d.key, "label": d.label, "group": d.group, "kind": kind, "min": min, "max": max})
+        })
+        .collect();
+    let differ: Vec<Value> = match (&ini, &mine) {
+        (Some(cur), Some(m)) => defs_diff(cur, m),
+        _ => vec![],
+    };
+    json!({
+        "found": ini.is_some(),
+        "path": p.display().to_string(),
+        "running": running(),
+        "locked": is_locked(),
+        "minutes": meta.and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() / 60),
+        "defs": defs,
+        "values": ini.as_ref().map(values).unwrap_or_default(),
+        "mine": mine.is_some(),
+        "differ": differ,
+        "backups": backups().len(),
+    })
+}
+
+fn defs_diff(cur: &Ini, want: &Ini) -> Vec<Value> {
+    defs()
+        .into_iter()
+        .filter_map(|d| {
+            let w = want.get(d.section, d.key)?;
+            let c = cur.get(d.section, d.key).unwrap_or_default();
+            (c != w).then(|| json!({"label": d.label, "now": c, "mine": w}))
+        })
+        .collect()
+}
+
+/// Saves the values from the settings page (only known keys, each checked against its range).
+pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String> {
+    let mut ini = Ini::load(&path()).ok_or("The settings file was not found. Start THE FINALS once, then try again.")?;
+    for d in defs() {
+        let Some(v) = vals.get(d.key).and_then(|v| v.as_f64()) else { continue };
+        let (lo, hi) = match d.kind {
+            Kind::Level => (0.0, 3.0),
+            Kind::Bool => (0.0, 1.0),
+            Kind::Number { min, max, .. } => (min, max),
+            Kind::Window => (0.0, 2.0),
+        };
+        let v = v.clamp(lo, hi);
+        let s = format(&d, v);
+        ini.set(d.section, d.key, &s);
+        for a in d.also {
+            ini.set(d.section, a, &s);
+        }
+    }
+    save(&ini)
+}
+
+pub fn save_mine() -> Result<(), String> {
+    let ini = Ini::load(&path()).ok_or("The settings file was not found.")?;
+    let mut keep = Ini::default();
+    for d in defs() {
+        if let Some(v) = ini.get(d.section, d.key) {
+            keep.set(d.section, d.key, &v);
+        }
+    }
+    std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(mine_path(), keep.text()).map_err(|e| e.to_string())
+}
+
+pub fn apply_mine() -> Result<bool, String> {
+    let mine = Ini::load(&mine_path()).ok_or("No saved settings yet.")?;
+    let mut ini = Ini::load(&path()).ok_or("The settings file was not found.")?;
+    for d in defs() {
+        if let Some(v) = mine.get(d.section, d.key) {
+            ini.set(d.section, d.key, &v);
+            for a in d.also {
+                ini.set(d.section, a, &v);
+            }
+        }
+    }
+    save(&ini)
+}
+
+/// Puts the newest backup back ("Undo last save").
+pub fn undo() -> Result<bool, String> {
+    let last = backups().pop().ok_or("No backup yet.")?;
+    let ini = Ini::load(&last).ok_or("The backup could not be read.")?;
+    let r = save(&ini);
+    let _ = std::fs::remove_file(&last);
+    // save() made a new backup of what we just replaced; drop it too, so Undo walks back in time
+    if let Some(newest) = backups().pop() {
+        let _ = std::fs::remove_file(newest);
+    }
+    r
+}
+
+pub fn open_folder() {
+    if let Some(dir) = path().parent() {
+        crate::system::open_path(dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ini_keeps_unknown_lines_and_sets_values() {
+        let mut i = Ini::parse("[ScalabilityGroups]\r\nsg.ShadowQuality=3\r\n\r\n[Other]\r\nFoo=1");
+        i.set("ScalabilityGroups", "sg.ShadowQuality", "0");
+        i.set("ScalabilityGroups", "sg.TextureQuality", "2");
+        assert_eq!(i.get("ScalabilityGroups", "sg.ShadowQuality").as_deref(), Some("0"));
+        assert_eq!(i.get("ScalabilityGroups", "sg.TextureQuality").as_deref(), Some("2"));
+        assert_eq!(i.get("Other", "Foo").as_deref(), Some("1"));
+    }
+    #[test]
+    fn values_are_written_like_the_game_writes_them() {
+        let d = defs();
+        let fps = d.iter().find(|d| d.key == "FrameRateLimit").unwrap();
+        assert_eq!(format(fps, 167.0), "167.000000");
+        let vs = d.iter().find(|d| d.key == "bUseVSync").unwrap();
+        assert_eq!(format(vs, 1.0), "True");
+        assert_eq!(value(vs, "False"), Some(0.0));
+    }
+}

@@ -18,6 +18,14 @@ Written in Rust.
   (5 spots), size and how long a pop-up stays. Every section has a Reset button, plus "reset all" (keeps your player).
 - **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
   "This is me" on a player page also sets the name the overlay watches.
+- **Game settings tab:** THE FINALS' own menu settings (window mode, resolution, frame rate limit, VSync, Anti-Lag 2,
+  every quality setting, mouse smoothing and more) in its settings file, GameUserSettings.ini. A backup before every save,
+  Undo, a lock so the game can't overwrite your values, and your own saved set to put back after a patch resets it. The
+  game reads the file only when it starts; nothing touches the running game, and Engine.ini is never changed. Same editor
+  as Floppa Boost (its `src/finals_settings.rs` is the original). Linux: found inside the Steam Proton prefix (app 2073850).
+- **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
+- **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
+  restore it on the site, in another browser or in the app. No account.
 - **Lobby ranks (experimental, off by default):** hold Tab on the scoreboard and a panel shows which players in your
   lobby are in the ranked top 10,000, with league and rank.
 - **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
@@ -108,6 +116,7 @@ cargo test
 | `src/scan.rs` | lobby ranks: screenshot, text recognition, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update |
+| `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
 
 Messages from the site are only accepted from pages on `https://thefinals-data.pages.dev`, and every setting is checked and

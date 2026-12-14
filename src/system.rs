@@ -185,6 +185,19 @@ mod imp {
 
 pub use imp::*;
 
+/// Opens a folder in the file manager (Explorer, or the Linux file manager).
+pub fn open_path(p: &std::path::Path) {
+    if !p.is_dir() {
+        return;
+    }
+    #[cfg(windows)]
+    open_url(&p.display().to_string());
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
 /// Opens only real web links (http/https) in the normal browser.
 pub fn open_link(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") {
