@@ -417,12 +417,116 @@ impl KeyWatch {
     }
 }
 
+/// One leaderboard's players found in the lobby.
+pub struct BoardHits {
+    pub label: String,
+    pub ranked: bool,
+    pub unit: String,
+    pub players: Vec<Value>,
+}
+
+fn fmt_n(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Which rank each lobby player shows: the chosen mode's; when they are not on its top 10,000 (and `best` is on),
+/// their best other board (the lowest rank number). Players on Ranked always carry their league for the badge, and
+/// a non-ranked line says their Ranked league and rank too. Pure, so it is unit tested.
+pub fn lobby_panel(hits: &[BoardHits], chosen: &str, best: bool) -> Vec<Value> {
+    let mut by: Vec<(String, Vec<(usize, &Value)>)> = vec![];
+    for (bi, h) in hits.iter().enumerate() {
+        for p in &h.players {
+            let name = p["name"].as_str().unwrap_or("").to_string();
+            match by.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                Some((_, v)) => v.push((bi, p)),
+                None => by.push((name, vec![(bi, p)])),
+            }
+        }
+    }
+    let chosen = chosen.to_lowercase();
+    let mut out: Vec<(u8, u64, Value)> = vec![];
+    for (name, entries) in by {
+        let rank_of = |p: &Value| p["rank"].as_u64().unwrap_or(u64::MAX);
+        let (pick, is_best) = match entries.iter().find(|(bi, _)| hits[*bi].label.to_lowercase() == chosen) {
+            Some(e) => (*e, false),
+            None if best => (*entries.iter().min_by_key(|(_, p)| rank_of(p)).unwrap(), true),
+            None => continue,
+        };
+        let (bi, p) = pick;
+        let h = &hits[bi];
+        let ranked = entries.iter().find(|(b, _)| hits[*b].ranked).map(|(_, p)| *p);
+        let also = match (h.ranked, ranked) {
+            (false, Some(r)) => format!("Ranked {} #{}", r["leagueName"].as_str().unwrap_or(""), fmt_n(rank_of(r))),
+            _ => String::new(),
+        };
+        out.push((
+            u8::from(is_best),
+            rank_of(p),
+            json!({"name": name, "club": p["club"], "me": p["me"], "rank": p["rank"], "score": p["score"], "unit": h.unit,
+                   "board": h.label, "best": is_best, "league": ranked.map(|r| r["league"].clone()).unwrap_or(json!("")),
+                   "leagueName": if h.ranked { p["leagueName"].clone() } else { json!("") }, "also": also, "more": 0}),
+        ));
+    }
+    out.sort_by_key(|(b, r, _)| (*b, *r));
+    out.into_iter().map(|(_, _, v)| v).take(12).collect()
+}
+
+/// Every mode's leaderboard of this season (Ranked comes from the rank watcher), kept for 20 minutes and read in the
+/// background while the game runs and lobby ranks is on, so a Tab press never waits for the internet.
+type Store = Arc<Mutex<HashMap<String, (Instant, Arc<Board>)>>>;
+
+/// The mode boards worth showing in a lobby: this season's, without Ranked (separate) and Sponsor (not a mode).
+fn mode_boards(ranked: &Board) -> Vec<embark::BoardInfo> {
+    ranked
+        .live
+        .iter()
+        .filter(|b| !b.ranked() && b.season == ranked.info.season && !b.name.eq_ignore_ascii_case("Sponsor"))
+        .cloned()
+        .collect()
+}
+
+fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache) {
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        if !settings.lock().unwrap().scanner || crate::system::game_pid().is_none() {
+            continue;
+        }
+        let Some(ranked) = cache.lock().unwrap().clone() else { continue };
+        for b in mode_boards(&ranked) {
+            let fresh = store.lock().unwrap().get(&b.slug).is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(20 * 60));
+            if fresh {
+                continue;
+            }
+            match embark::fetch(&b.slug) {
+                Ok(board) => {
+                    store.lock().unwrap().insert(b.slug.clone(), (Instant::now(), Arc::new(board)));
+                }
+                Err(e) => crate::log::log(format!("lobby ranks: could not load {}: {e}", b.label())),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 pub enum ScanOut {
     Panel(Value),
     Note(String),
 }
 
-pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(ScanOut) + Send>) {
+pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::watch::StreamShared, out: Box<dyn Fn(ScanOut) + Send>) {
+    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let (st, se, ca) = (store.clone(), settings.clone(), cache.clone());
+        std::thread::Builder::new().name("lobby-boards".into()).spawn(move || keep_boards(st, se, ca)).ok();
+    }
     let mut held = Duration::ZERO;
     let mut last: Option<Instant> = None;
     let mut pid: Option<u32> = None;
@@ -430,10 +534,10 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
     let mut own: Option<(Instant, Arc<Board>)> = None;
     let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
     loop {
-        let (on, me) = {
+        let (on, me, lobby_board, lobby_best) = {
             let s = settings.lock().unwrap();
             // holding the scoreboard key is a request, so lobby ranks works even while pop-ups are paused
-            (s.scanner, s.player.clone())
+            (s.scanner, s.player.clone(), s.lobby_board.clone(), s.lobby_best)
         };
         if !on {
             held = Duration::ZERO;
@@ -483,20 +587,44 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, out: Box<dyn Fn(S
                     // the last reading's text, only on this computer, replaced every time: shows exactly what was read
                     let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
                     let scan = match_lines(&lines, &b.rows, &me);
+                    // the same reading against every mode's board
+                    let mut hits = vec![BoardHits { label: "Ranked".into(), ranked: true, unit: b.unit.clone(), players: scan.players.clone() }];
+                    if scan.is_scoreboard() {
+                        let modes = mode_boards(&b);
+                        let st = store.lock().unwrap().clone();
+                        for m in modes {
+                            if let Some((_, mb)) = st.get(&m.slug) {
+                                let found = match_lines(&lines, &mb.rows, &me).players;
+                                hits.push(BoardHits { label: m.label(), ranked: false, unit: mb.unit.clone(), players: found });
+                            }
+                        }
+                    }
+                    // which mode: the setting, or (auto) the board of the player's own last rank change
+                    let chosen = match lobby_board.to_lowercase().as_str() {
+                        "auto" => stream.lock().unwrap()["change"]["board"].as_str().unwrap_or("Ranked").to_string(),
+                        "ranked" => "Ranked".to_string(),
+                        _ => lobby_board.clone(),
+                    };
+                    let players = lobby_panel(&hits, &chosen, lobby_best);
                     crate::log::log(format!(
-                        "lobby ranks: {} rows, {} player IDs, own ID {}, {} ranked, {} ms",
+                        "lobby ranks: {} rows, {} player IDs, own ID {}, {} ranked, {} on any board ({} boards), {} ms",
                         lines.len(),
                         scan.ids,
                         if scan.me_seen { "seen" } else { "not seen" },
                         scan.players.len(),
+                        players.len(),
+                        hits.len(),
                         started.elapsed().as_millis()
                     ));
                     if scan.is_scoreboard() {
-                        let note = format!(
-                            "Read {} players on the scoreboard. Only players in the ranked top 10,000 show up.",
-                            scan.ids
-                        );
-                        out(ScanOut::Panel(json!({"players": scan.players, "read": scan.ids, "note": note})));
+                        let note = if lobby_best {
+                            format!("Read {} players. {chosen} rank, or their best other mode. Only top 10,000 players show up.", scan.ids)
+                        } else {
+                            format!("Read {} players. {chosen} rank only. Only top 10,000 players show up.", scan.ids)
+                        };
+                        out(ScanOut::Panel(json!({"players": players, "read": scan.ids, "note": note,
+                            "title": format!("LOBBY: {}", chosen.to_uppercase()), "chosen": chosen,
+                            "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })})));
                     } else {
                         // Tab in the menus, or the scoreboard was not open yet: show nothing, try again soon
                         crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", scan.ids));
@@ -756,6 +884,29 @@ mod tests {
         assert!(scan.me_seen, "own ID read as TTVKlANFLOPPAYTÄ3972");
         assert!(scan.is_scoreboard());
         assert!(scan.ids >= 8, "{}", scan.ids);
+    }
+
+    #[test]
+    fn lobby_shows_the_chosen_mode_or_the_best_other() {
+        let p = |name: &str, rank: u64, league: &str| json!({"name": name, "rank": rank, "score": 1000, "club": "", "me": false,
+            "league": league, "leagueName": if league.is_empty() { "" } else { "Diamond 2" }});
+        let hits = vec![
+            BoardHits { label: "Ranked".into(), ranked: true, unit: "RS".into(), players: vec![p("A#1", 500, "diamond-2"), p("B#2", 9000, "gold-1")] },
+            BoardHits { label: "Team Deathmatch".into(), ranked: false, unit: "points".into(), players: vec![p("A#1", 40, ""), p("C#3", 1200, "")] },
+            BoardHits { label: "Blast Off".into(), ranked: false, unit: "points".into(), players: vec![p("D#4", 77, ""), p("B#2", 300, "")] },
+        ];
+        let out = lobby_panel(&hits, "Team Deathmatch", true);
+        let rows: Vec<(String, String, bool)> = out.iter().map(|v| (v["name"].as_str().unwrap().into(), v["board"].as_str().unwrap().into(), v["best"].as_bool().unwrap())).collect();
+        // on TDM first (by TDM rank), then the others with their best board
+        assert_eq!(rows, vec![
+            ("A#1".into(), "Team Deathmatch".into(), false), ("C#3".into(), "Team Deathmatch".into(), false),
+            ("D#4".into(), "Blast Off".into(), true), ("B#2".into(), "Blast Off".into(), true),
+        ]);
+        assert_eq!(out[0]["also"], "Ranked Diamond 2 #500");
+        assert_eq!(out[0]["league"], "diamond-2");
+        // only the chosen mode
+        assert_eq!(lobby_panel(&hits, "Team Deathmatch", false).len(), 2);
+        assert_eq!(lobby_panel(&hits, "Ranked", false).len(), 2);
     }
 
     #[test]

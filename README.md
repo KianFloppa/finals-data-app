@@ -40,7 +40,9 @@ Written in Rust.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
   restore it on the site, in another browser or in the app. No account.
 - **Lobby ranks (experimental, off by default):** hold your scoreboard key on the match scoreboard and a panel shows
-  which players in your lobby are in the ranked top 10,000, with league and rank. Only whole Embark IDs (name and
+  the players in your lobby who are in a top 10,000: their rank in the mode you choose (Auto: the mode you played
+  last), or their best other mode, with their Ranked league as an extra line. Every mode's board of this season is
+  read in the background (about 0.5 MB each, every 20 minutes, only while the game runs and lobby ranks is on). Only whole Embark IDs (name and
   #1234) count, only on a real match scoreboard; the key comes from the game's own key bindings file (Tab if unchanged,
   Windows). Every reading is written to the log, and a problem shows as a pop-up. It works while pop-ups are paused.
   Text recognition returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back

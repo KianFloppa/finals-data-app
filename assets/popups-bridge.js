@@ -9,7 +9,7 @@
   // the pop-up window sits 6 px from the screen edge (60 px from the bottom, above the taskbar): do the same here
   var css = document.createElement("style");
   css.textContent = "#wrap{top:var(--t,0px);left:var(--s,0px);right:var(--s,0px);bottom:var(--b,0px)}" +
-    "#panel.left{left:calc(18px + var(--s,0px))}#panel.right{right:calc(18px + var(--s,0px))}";
+    "";
   document.head.appendChild(css);
 
   // size of one screen pixel of the player's monitor in this source: 1 when the source is as big as the screen
@@ -21,6 +21,7 @@
   function place(o, scr) {
     var k = (o.scale || 100) / 100;
     root.setProperty("--s", 6 / k + "px"); root.setProperty("--t", 6 / k + "px"); root.setProperty("--b", 60 / k + "px");
+    root.setProperty("--pb", 110 / k + "px"); // the lobby panel ends this far above the bottom edge (overlay.rs PANEL_BOTTOM)
     var o2 = {}; for (var key in o) o2[key] = o[key];
     o2.scale = (o.scale || 100) * fit(scr);
     o2.sound = false; // sound is handled below, only when asked for

@@ -13,6 +13,9 @@ use wry::{WebContext, WebView, WebViewBuilder};
 use crate::UserEvent;
 use crate::settings::Settings;
 
+/// How far above the screen's bottom edge a bottom panel ends (clear of the health bar), in screen pixels at 100%.
+pub const PANEL_BOTTOM: f64 = 110.0;
+
 /// The lobby ranks panel is on screen (the scoreboard reader waits until it is gone, so it never reads it).
 pub static PANEL_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -82,10 +85,9 @@ pub fn html() -> String {
 
 /// Size of the overlay window in logical pixels (room for three pop-ups, or the scoreboard panel).
 fn logical_size(kind: Kind, s: &Settings) -> (f64, f64) {
-    let k = s.scale as f64 / 100.0;
     match kind {
-        Kind::Toast => (470.0 * k, 400.0 * k),
-        Kind::Panel => (390.0 * k, 760.0 * k),
+        Kind::Toast => (470.0 * s.scale as f64 / 100.0, 400.0 * s.scale as f64 / 100.0),
+        Kind::Panel => (390.0 * s.scan_scale as f64 / 100.0, 760.0 * s.scan_scale as f64 / 100.0),
     }
 }
 
@@ -168,8 +170,23 @@ impl Overlay {
                 _ => (mx + mw - w - pad, my + pad),
             },
             Kind::Panel => {
-                let y = my + (mh - h) / 2.0;
-                if s.scan_side == "right" { (mx + mw - w - pad, y) } else { (mx + pad, y) }
+                // bottom: above the health bar in the bottom corner (the scoreboard ends above it)
+                let pos = s.scan_pos.as_str();
+                let x = if pos.contains("right") {
+                    mx + mw - w - pad
+                } else if pos.contains("center") {
+                    mx + (mw - w) / 2.0
+                } else {
+                    mx + pad
+                };
+                let y = if pos.starts_with("top") {
+                    my + pad
+                } else if pos.starts_with("bottom") {
+                    my + mh - h - PANEL_BOTTOM * sf
+                } else {
+                    my + (mh - h) / 2.0
+                };
+                (x, y)
             }
         };
         self.window.set_inner_size(PhysicalSize::new(w, h));
@@ -185,7 +202,7 @@ impl Overlay {
     }
 
     pub fn panel(&mut self, p: &Value, s: &Settings) {
-        let o = json!({"side": s.scan_side, "scale": s.scale, "seconds": s.seconds.max(6)});
+        let o = json!({"pos": s.scan_pos, "look": s.scan_look, "scale": s.scan_scale, "seconds": s.seconds.max(6)});
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
         crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen()}));
         self.show(s);

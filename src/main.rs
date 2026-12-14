@@ -412,11 +412,11 @@ impl App {
                 "panel" => {
                     self.ensure_overlay(target, overlay::Kind::Panel);
                     let s = self.s.clone();
-                    let p = json!({"players":[
-                        {"name":"Example#0001","rank":12,"league":"ruby","leagueName":"Ruby","score":68120,"club":"ABC","me":false,"more":0},
-                        {"name":"You#1234","rank":1980,"league":"diamond-2","leagueName":"Diamond 2","score":41220,"club":"","me":true,"more":0},
-                        {"name":"Another#4321","rank":7311,"league":"platinum-1","leagueName":"Platinum 1","score":30005,"club":"","me":false,"more":1}],
-                        "note":"Test: this is how the scoreboard reader shows a lobby."});
+                    let p = json!({"title":"LOBBY: TEAM DEATHMATCH","chosen":"Team Deathmatch","players":[
+                        {"name":"Example#0001","rank":12,"league":"ruby","leagueName":"","score":68120,"unit":"points","board":"Team Deathmatch","best":false,"also":"Ranked Ruby #12","club":"ABC","me":false,"more":0},
+                        {"name":"You#1234","rank":1562,"league":"","leagueName":"","score":1904,"unit":"points","board":"Team Deathmatch","best":false,"also":"","club":"","me":true,"more":0},
+                        {"name":"Another#4321","rank":311,"league":"","leagueName":"","score":5005,"unit":"points","board":"Blast Off","best":true,"also":"","club":"","me":false,"more":0}],
+                        "note":"Test: this is how lobby ranks shows a lobby."});
                     if let Some(o) = &mut self.panel {
                         o.panel(&p, &s);
                     }
@@ -617,10 +617,10 @@ fn main() {
     // scoreboard reader (sleeps unless it is switched on and the game runs)
     {
         let p = proxy.clone();
-        let (sh, c) = (shared.clone(), cache.clone());
+        let (sh, c, st) = (shared.clone(), cache.clone(), stream_state.clone());
         std::thread::Builder::new()
             .name("scoreboard".into())
-            .spawn(move || scan::run(sh, c, Box::new(move |o| { let _ = p.send_event(UserEvent::Scan(o)); })))
+            .spawn(move || scan::run(sh, c, st, Box::new(move |o| { let _ = p.send_event(UserEvent::Scan(o)); })))
             .ok();
     }
     // updates: checked above before anything opened; again after 2 minutes (in case the internet was not up yet),

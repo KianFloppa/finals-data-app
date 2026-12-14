@@ -34,6 +34,16 @@ pub struct Settings {
     /// Experimental: read the scoreboard (hold Tab) and show the ranks of the players in the lobby.
     pub scanner: bool,
     pub scan_side: String,
+    /// Lobby ranks panel: where ("bottom-left" below the scoreboard, "top-left", "left", "bottom-right", "top-right",
+    /// "right", "bottom-center"), how it looks ("compact", "full", "minimal") and its own size in percent.
+    pub scan_pos: String,
+    pub scan_look: String,
+    pub scan_scale: u32,
+    /// Lobby ranks: which mode's rank to show. "auto" (the mode played last), "ranked", or a board name like
+    /// "Team Deathmatch".
+    pub lobby_board: String,
+    /// Lobby ranks: players not on that mode's top 10,000 show their best other mode.
+    pub lobby_best: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
     pub paused: bool,
@@ -70,6 +80,11 @@ impl Default for Settings {
             only_game: true,
             scanner: false,
             scan_side: "left".into(),
+            scan_pos: "bottom-left".into(),
+            scan_look: "compact".into(),
+            scan_scale: 100,
+            lobby_board: "auto".into(),
+            lobby_best: true,
             autostart: false,
             close_to_tray: true,
             paused: false,
@@ -83,6 +98,9 @@ impl Default for Settings {
 }
 
 /// Built-in sounds (Android Open Source Project, see assets/sounds/CREDITS.md), "custom" = the player's own file.
+/// Where the lobby ranks panel can be (the default keeps every scoreboard column free).
+pub const PANEL_POS: &[&str] = &["bottom-left", "top-left", "left", "bottom-right", "top-right", "right", "bottom-center"];
+
 pub const SOUNDS: &[&str] = &["rhea", "carme", "tethys", "europa", "ariel", "ceres", "titan", "iapetus", "salacia", "custom", "none"];
 pub const CORNERS: &[&str] = &["top-right", "top-left", "top-center", "bottom-right", "bottom-left"];
 
@@ -95,6 +113,12 @@ impl Settings {
         let d = Settings::default();
         self.player = self.player.trim().chars().filter(|c| !c.is_control()).take(64).collect();
         self.pushed_min = self.pushed_min.clamp(1, 5000);
+        let lb = self.lobby_board.trim();
+        self.lobby_board = if !lb.is_empty() && lb.len() <= 32 && lb.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-') {
+            lb.to_string()
+        } else {
+            d.lobby_board.clone()
+        };
         self.sound_up = pick(&self.sound_up, SOUNDS, &d.sound_up);
         self.sound_down = pick(&self.sound_down, SOUNDS, &d.sound_down);
         self.volume = self.volume.min(100);
@@ -102,6 +126,9 @@ impl Settings {
         self.scale = self.scale.clamp(60, 200);
         self.seconds = self.seconds.clamp(3, 30);
         self.scan_side = pick(&self.scan_side, &["left", "right"], &d.scan_side);
+        self.scan_pos = pick(&self.scan_pos, PANEL_POS, &d.scan_pos);
+        self.scan_look = pick(&self.scan_look, &["compact", "full", "minimal"], &d.scan_look);
+        self.scan_scale = self.scan_scale.clamp(60, 160);
         self.muted = self
             .muted
             .iter()
