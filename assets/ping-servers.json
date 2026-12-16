@@ -1,0 +1,222 @@
+{
+ "version": 1,
+ "updated": "2026-12-16",
+ "port": 7600,
+ "source": "Endpoints of THE FINALS' own region ping (QLKN on UDP 7600), from FinalsPing (MIT, github.com/thba7/FinalsPing, seed list of 2026-10-29); regions from Google Cloud's published IP ranges (gstatic.com/ipranges/cloud.json, 2026-12-16).",
+ "regions": [
+  {
+   "id": "europe-west1",
+   "name": "Belgium",
+   "group": "Europe",
+   "hosts": [
+    "35.187.53.168",
+    "35.195.201.202",
+    "207.175.184.230",
+    "130.211.74.248"
+   ]
+  },
+  {
+   "id": "europe-north1",
+   "name": "Finland",
+   "group": "Europe",
+   "hosts": [
+    "35.228.234.40",
+    "35.228.214.3",
+    "35.228.93.90",
+    "34.88.73.193"
+   ]
+  },
+  {
+   "id": "europe-west4",
+   "name": "Netherlands",
+   "group": "Europe",
+   "hosts": [
+    "34.7.158.19",
+    "34.90.7.217",
+    "34.12.11.117",
+    "34.141.240.87"
+   ]
+  },
+  {
+   "id": "europe-central2",
+   "name": "Poland",
+   "group": "Europe",
+   "hosts": [
+    "34.116.158.252",
+    "34.116.228.29",
+    "34.158.231.118",
+    "34.158.238.255"
+   ]
+  },
+  {
+   "id": "us-central1",
+   "name": "Iowa",
+   "group": "North America",
+   "hosts": [
+    "136.119.12.240",
+    "35.222.162.219",
+    "35.184.127.57",
+    "34.58.91.66"
+   ]
+  },
+  {
+   "id": "us-west2",
+   "name": "Los Angeles",
+   "group": "North America",
+   "hosts": [
+    "34.102.104.251",
+    "34.20.173.35",
+    "34.20.174.39",
+    "35.235.71.162"
+   ]
+  },
+  {
+   "id": "us-west1",
+   "name": "Oregon",
+   "group": "North America",
+   "hosts": [
+    "34.187.185.209",
+    "136.67.185.152",
+    "8.235.122.199",
+    "34.187.148.126"
+   ]
+  },
+  {
+   "id": "us-east1",
+   "name": "South Carolina",
+   "group": "North America",
+   "hosts": [
+    "34.75.165.233",
+    "136.108.203.135",
+    "34.148.210.90",
+    "136.108.149.181"
+   ]
+  },
+  {
+   "id": "us-south1",
+   "name": "Texas",
+   "group": "North America",
+   "hosts": [
+    "34.174.25.115",
+    "34.174.101.234",
+    "34.174.222.10",
+    "34.174.6.29"
+   ]
+  },
+  {
+   "id": "us-east4",
+   "name": "Virginia",
+   "group": "North America",
+   "hosts": [
+    "35.245.69.218",
+    "34.86.91.26",
+    "136.90.72.79",
+    "34.11.27.177"
+   ]
+  },
+  {
+   "id": "southamerica-west1",
+   "name": "Santiago",
+   "group": "South America",
+   "hosts": [
+    "34.176.254.88",
+    "34.176.165.138",
+    "34.176.232.88"
+   ]
+  },
+  {
+   "id": "southamerica-east1",
+   "name": "Sao Paulo",
+   "group": "South America",
+   "hosts": [
+    "34.95.223.99",
+    "34.95.192.62",
+    "34.39.229.44",
+    "35.247.205.196"
+   ]
+  },
+  {
+   "id": "asia-east2",
+   "name": "Hong Kong",
+   "group": "Asia",
+   "hosts": [
+    "34.92.149.219",
+    "34.150.127.5",
+    "34.150.86.186",
+    "34.92.121.254"
+   ]
+  },
+  {
+   "id": "asia-south1",
+   "name": "Mumbai",
+   "group": "Asia",
+   "hosts": [
+    "35.200.221.44",
+    "34.14.128.137",
+    "35.200.215.209"
+   ]
+  },
+  {
+   "id": "asia-southeast1",
+   "name": "Singapore",
+   "group": "Asia",
+   "hosts": [
+    "34.21.224.160",
+    "34.21.250.182",
+    "34.124.211.234"
+   ]
+  },
+  {
+   "id": "asia-east1",
+   "name": "Taiwan",
+   "group": "Asia",
+   "hosts": [
+    "35.234.51.145",
+    "35.189.191.88",
+    "35.221.254.47",
+    "35.201.240.220"
+   ]
+  },
+  {
+   "id": "asia-northeast1",
+   "name": "Tokyo",
+   "group": "Asia",
+   "hosts": [
+    "34.104.221.236",
+    "34.180.86.158",
+    "34.85.8.58"
+   ]
+  },
+  {
+   "id": "me-central2",
+   "name": "Dammam",
+   "group": "Middle East",
+   "hosts": [
+    "34.166.215.101",
+    "8.228.200.135",
+    "34.166.112.32"
+   ]
+  },
+  {
+   "id": "australia-southeast2",
+   "name": "Melbourne",
+   "group": "Oceania",
+   "hosts": [
+    "34.129.78.179",
+    "34.129.206.175",
+    "34.129.72.79",
+    "34.129.180.233"
+   ]
+  },
+  {
+   "id": "australia-southeast1",
+   "name": "Sydney",
+   "group": "Oceania",
+   "hosts": [
+    "34.151.101.120",
+    "34.87.244.225",
+    "35.189.48.163"
+   ]
+  }
+ ]
+}

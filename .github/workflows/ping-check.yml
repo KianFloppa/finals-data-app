@@ -1,0 +1,25 @@
+# Checks the ping test's endpoints from a real internet connection (Claude's build machine blocks UDP).
+# Manual only: runs when started by hand under Actions, never on a push or a schedule.
+# It downloads the released Linux app and runs `FinalsData --ping-test` (no window), which prints every region's result.
+name: Ping check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ping:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Libraries the app links against
+        run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-0 libayatana-appindicator3-1 >/dev/null
+      - name: Download the released Linux app and check its hash
+        run: |
+          curl -sSfL -o version.json https://thefinals-data.pages.dev/app/version.json
+          curl -sSfL -o FinalsData https://thefinals-data.pages.dev/app/FinalsData-linux-x86_64
+          python3 -c "import json,hashlib;v=json.load(open('version.json'));h=hashlib.sha256(open('FinalsData','rb').read()).hexdigest();print('version',v['version']);assert h==v['linux']['sha256'],'hash mismatch'"
+          chmod +x FinalsData
+      - name: Ping every region
+        run: |
+          ./FinalsData --ping-test | tee ping.json
+          python3 -c "import json;r=json.load(open('ping.json'));ok=[x for x in r['regions'] if 'ms' in x];print(len(ok),'of',len(r['regions']),'regions answered');[print(x['group'],'|',x['name'],'|',x.get('ms','no answer'),'ms') for x in r['regions']];assert ok,'no region answered'"

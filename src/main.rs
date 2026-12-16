@@ -15,6 +15,7 @@ mod game_settings;
 mod log;
 mod net;
 mod overlay;
+mod ping;
 mod scan;
 mod settings;
 mod signals;
@@ -59,6 +60,8 @@ pub enum UserEvent {
     Watch(watch::Out),
     Scan(scan::ScanOut),
     SiteIpc(String),
+    /// Result of the region ping test (ping.rs), for the site's page.
+    Ping(Value),
     OverlayIdle(overlay::Kind),
     Tray(TrayIconEvent),
     Hotkey,
@@ -96,6 +99,8 @@ struct App {
     status: Value,
     update: Option<update::UpdateInfo>,
     update_msg: String,
+    /// a region ping test is running (ping.rs)
+    pinging: bool,
     scan_note: String,
     proxy: EventLoopProxy<UserEvent>,
     args: Vec<String>,
@@ -437,6 +442,17 @@ impl App {
             "check" => {
                 let _ = self.watch_tx.send(watch::Cmd::CheckNow);
             }
+            "ping" => {
+                // region ping test (ping.rs): a few seconds on its own thread, one test at a time
+                if !self.pinging {
+                    self.pinging = true;
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let r = ping::run(&site());
+                        let _ = proxy.send_event(UserEvent::Ping(r));
+                    });
+                }
+            }
             "checkupdate" => self.check_update_now(),
             "resetsession" => {
                 let _ = self.watch_tx.send(watch::Cmd::ResetSession);
@@ -571,6 +587,11 @@ fn single_instance(proxy: EventLoopProxy<UserEvent>, just_updated: bool) -> bool
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--ping-test") {
+        // no window, no update, no second-instance check: measure, print, exit (cloud check of the ping endpoints)
+        ping::cli(&site());
+        return;
+    }
     let start_hidden = args.iter().any(|a| a == "--tray");
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia").exists() {
@@ -664,6 +685,7 @@ fn main() {
         status: json!({}),
         update: None,
         update_msg: String::new(),
+        pinging: false,
         scan_note: String::new(),
         proxy,
         args,
@@ -737,6 +759,12 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Show) => app.open_main(target, ""),
             Event::UserEvent(UserEvent::SiteIpc(m)) => app.on_site(target, &m),
+            Event::UserEvent(UserEvent::Ping(r)) => {
+                app.pinging = false;
+                if let Some(m) = &app.main {
+                    let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.ping && window.__fdApp.ping({r})"));
+                }
+            }
             Event::UserEvent(UserEvent::OverlayIdle(kind)) => {
                 let o = if kind == overlay::Kind::Toast { &mut app.toast } else { &mut app.panel };
                 if let Some(o) = o {

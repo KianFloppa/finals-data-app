@@ -42,6 +42,11 @@ Written in Rust.
   changed the panel). Events carry numbers: a source that reconnects gets what it missed in the last 15 s (a lost
   "hide the panel" kept the panel on stream for up to a minute), and a window the app hides at once (settings changed)
   goes from the stream too.
+- **Ping test (1.1.0):** your ping, jitter and packet loss to all 20 THE FINALS server regions (Europe, North America,
+  South America, Asia, the Middle East and Oceania), on the site's Ping Test page in the app. The app sends the same tiny
+  UDP packet the game uses to measure regions (to port 7600 on each region's ping endpoints), 4 times to up to 3
+  endpoints per region, only when you press the button. The endpoint list comes from the site (`/data/ping-servers.json`)
+  so it can change without an update; a copy is built in. Probe format and first list: FinalsPing (MIT, see License).
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
@@ -110,6 +115,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
 | Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |
+| Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
 
@@ -167,6 +173,7 @@ cargo test
 | `src/signals.rs` | match signals while the game runs (long-lived UDP ports of the game, save file writes), written to the log |
 | `assets/popups-bridge.js` | the part of `/popups` that receives the pushed pop-ups and draws them at the screen's size |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
+| `src/ping.rs`, `assets/ping-servers.json` | ping test: region ping over the game's QLKN packet (UDP 7600), `--ping-test` prints it without a window |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
 
 Messages from the site are only accepted from pages on `https://thefinals-data.pages.dev`, and every setting is checked and
@@ -180,6 +187,9 @@ The code is MIT licensed (see `LICENSE`). Not covered by it:
   the FINALS DATA site.
 - `assets/sounds/`: Android Open Source Project notification sounds, Apache License 2.0 (see `assets/sounds/CREDITS.md`).
 - `assets/fonts/`: Inter and Barlow Condensed, SIL Open Font License (license files next to them).
+- The ping test's probe format and its first endpoint list come from FinalsPing (https://github.com/thba7/FinalsPing),
+  MIT License, Copyright (c) 2026 FinalsPing contributors. The regions of the endpoints come from Google Cloud's
+  published IP ranges.
 
 Fan project by [KianFloppa](https://kianfloppa.pages.dev). Not affiliated with or endorsed by Embark Studios.
 THE FINALS is a trademark of Embark Studios AB.
