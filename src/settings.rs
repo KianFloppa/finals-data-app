@@ -60,6 +60,14 @@ pub struct Settings {
     /// Help the server status page (1.2.0): send region pings (no name, no ID, no IP stored) every 10 minutes while
     /// THE FINALS runs and after each ping test. Off until the player turns it on.
     pub share_ping: bool,
+    /// 1.3.0: pop-up when a picked server region shows "failing" on the status page (off by default) ...
+    pub server_warn: bool,
+    /// ... these regions (the status page's ids, e.g. "europe-west1").
+    pub server_regions: Vec<String>,
+    /// 1.3.0: pop-ups 7 days and 1 day before the season ends.
+    pub season_remind: bool,
+    /// 1.3.0: "Pause pop-ups for 1 hour" from the tray: when the pause ends (seconds since 1970), 0 = no timer.
+    pub pause_until: u64,
 }
 
 impl Default for Settings {
@@ -97,6 +105,10 @@ impl Default for Settings {
             stream: true,
             hotkey: true,
             share_ping: false,
+            server_warn: false,
+            server_regions: vec![],
+            season_remind: true,
+            pause_until: 0,
         }
     }
 }
@@ -133,6 +145,16 @@ impl Settings {
         self.scan_pos = pick(&self.scan_pos, PANEL_POS, &d.scan_pos);
         self.scan_look = pick(&self.scan_look, &["compact", "full", "minimal"], &d.scan_look);
         self.scan_scale = self.scan_scale.clamp(60, 160);
+        self.server_regions = self
+            .server_regions
+            .iter()
+            .filter(|r| !r.is_empty() && r.len() <= 32 && r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            .take(30)
+            .cloned()
+            .collect();
+        if !self.paused {
+            self.pause_until = 0;
+        }
         self.muted = self
             .muted
             .iter()

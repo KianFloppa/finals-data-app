@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts;
 mod embark;
 mod game_settings;
 mod log;
@@ -70,6 +71,8 @@ pub enum UserEvent {
     Update(Option<update::UpdateInfo>, bool),
     /// Result of "Check for updates" (tray or settings page).
     UpdateChecked(Result<Option<update::UpdateInfo>, String>),
+    /// 1.3.0: the 1-hour pause from the tray may be over (checked against Settings::pause_until).
+    Unpause,
 }
 
 struct MainWindow {
@@ -83,6 +86,11 @@ struct TrayParts {
     show: MenuItem,
     settings: MenuItem,
     pause: CheckMenuItem,
+    /// 1.3.0
+    pause_hour: MenuItem,
+    servers: MenuItem,
+    ping: MenuItem,
+    game: MenuItem,
     update: MenuItem,
     quit: MenuItem,
 }
@@ -270,6 +278,18 @@ impl App {
                 "window.__fdApp && window.__fdApp.state && window.__fdApp.state({})",
                 self.state()
             ));
+        }
+    }
+
+    /// 1.3.0: wakes the app when a timed pause ends (a thread that sleeps, no polling).
+    fn unpause_timer(&self) {
+        if self.s.paused && self.s.pause_until > 0 {
+            let wait = self.s.pause_until.saturating_sub(watch::now_s());
+            let p = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(wait + 1));
+                let _ = p.send_event(UserEvent::Unpause);
+            });
         }
     }
 
@@ -719,6 +739,15 @@ fn main() {
             Event::NewEvents(StartCause::Init) => {
                 log::log(format!("FINALS DATA {} started", update::VERSION));
                 app.tray = make_tray();
+                // a 1-hour pause from before a restart: end it now if it is over, else wake up when it is
+                if app.s.paused && app.s.pause_until > 0 {
+                    if watch::now_s() >= app.s.pause_until {
+                        let s = Settings { paused: false, pause_until: 0, ..app.s.clone() };
+                        app.apply(s);
+                    } else {
+                        app.unpause_timer();
+                    }
+                }
                 {
                     let p = app.proxy.clone();
                     global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
@@ -882,6 +911,13 @@ fn main() {
                 }
                 app.push_state();
             }
+            Event::UserEvent(UserEvent::Unpause) => {
+                if app.s.paused && app.s.pause_until > 0 && watch::now_s() >= app.s.pause_until {
+                    log::log("1-hour pause over");
+                    let s = Settings { paused: false, pause_until: 0, ..app.s.clone() };
+                    app.apply(s);
+                }
+            }
             Event::UserEvent(UserEvent::Hotkey) => {
                 log::log("hotkey Ctrl+Shift+F9");
                 let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
@@ -901,8 +937,21 @@ fn main() {
                 } else if id == t.show.id() {
                     let _ = app.watch_tx.send(watch::Cmd::ShowRank);
                 } else if id == t.pause.id() {
-                    let s = Settings { paused: t.pause.is_checked(), ..app.s.clone() };
+                    // the normal pause has no timer (it clears a running 1-hour pause too)
+                    let s = Settings { paused: t.pause.is_checked(), pause_until: 0, ..app.s.clone() };
                     app.apply(s);
+                } else if id == t.pause_hour.id() {
+                    let s = Settings { paused: true, pause_until: watch::now_s() + 3600, ..app.s.clone() };
+                    app.apply(s);
+                    app.unpause_timer();
+                    app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Pop-ups paused",
+                        "lines":["Pop-ups are paused for 1 hour, then they turn back on by themselves"],"league":"","sound":""}));
+                } else if id == t.servers.id() {
+                    app.open_main(target, "/servers/");
+                } else if id == t.ping.id() {
+                    app.open_main(target, "/app/ping/");
+                } else if id == t.game.id() {
+                    app.open_main(target, "/app/game/");
                 } else if id == t.update.id() {
                     app.install_update(target);
                 } else if id == t.quit.id() {
@@ -928,13 +977,17 @@ fn make_tray() -> Option<TrayParts> {
     let show = MenuItem::new("Show my rank now", true, None);
     let settings = MenuItem::new("Overlay settings", true, None);
     let pause = CheckMenuItem::new("Pause pop-ups", true, Settings::load().paused, None);
+    let pause_hour = MenuItem::new("Pause pop-ups for 1 hour", true, None);
+    let servers = MenuItem::new("Server status", true, None);
+    let ping = MenuItem::new("Ping test", true, None);
+    let game = MenuItem::new("Game settings", true, None);
     let update = MenuItem::new(format!("Version {}: check for updates", update::VERSION), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
     // Update and Pause are far apart (they used to sit next to each other and got mixed up)
     menu.append_items(&[
-        &open, &settings, &show, &PredefinedMenuItem::separator(), &update, &PredefinedMenuItem::separator(), &pause,
-        &PredefinedMenuItem::separator(), &quit,
+        &open, &settings, &show, &PredefinedMenuItem::separator(), &servers, &ping, &game, &PredefinedMenuItem::separator(),
+        &update, &PredefinedMenuItem::separator(), &pause, &pause_hour, &PredefinedMenuItem::separator(), &quit,
     ])
     .ok()?;
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
@@ -946,5 +999,5 @@ fn make_tray() -> Option<TrayParts> {
         .with_icon(icon)
         .build()
         .ok()?;
-    Some(TrayParts { _icon: tray, open, show, settings, pause, update, quit })
+    Some(TrayParts { _icon: tray, open, show, settings, pause, pause_hour, servers, ping, game, update, quit })
 }

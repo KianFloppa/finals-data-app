@@ -7,7 +7,7 @@
 use crate::embark::{self, Board, BoardInfo, Row};
 use crate::settings::Settings;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -185,6 +185,11 @@ pub struct Watcher {
     known: HashMap<String, (u64, Option<u64>)>,
     known_at: Option<Instant>,
     known_ok: bool,
+    /// 1.3.0: server warnings and season reminders (crate::alerts)
+    srv_at: Option<Instant>,
+    srv_failing: HashSet<String>,
+    season_at: Option<Instant>,
+    reminded: Vec<String>,
 }
 
 impl Watcher {
@@ -196,6 +201,7 @@ impl Watcher {
             lookup_pending: !s_player_empty(), looking: false, resolved: None, ambiguous: false,
             stream, change_id: 0, last_change: Value::Null, ruby_cut: None,
             known: HashMap::new(), known_at: None, known_ok: false,
+            srv_at: None, srv_failing: HashSet::new(), season_at: None, reminded: crate::alerts::load_reminded(),
         }
     }
 
@@ -309,6 +315,7 @@ impl Watcher {
         }
         if self.game.is_some() {
             self.probe.tick(&self.game_pids);
+            self.alerts();
         }
         if !self.active() {
             if self.exited.is_some_and(|t| t.elapsed() >= AFTER_EXIT) {
@@ -558,6 +565,50 @@ impl Watcher {
         let mut v: Vec<&Tracked> = self.order.iter().filter_map(|k| self.boards.get(k)).filter(|t| t.now.is_some()).collect();
         v.sort_by_key(|t| (!t.info.ranked(), t.now.as_ref().map(|n| n.rank).unwrap_or(u32::MAX)));
         v
+    }
+
+    /// 1.3.0: server warnings (every 5 minutes) and season end reminders (every 30 minutes), while the game runs.
+    fn alerts(&mut self) {
+        if !self.s.overlay || self.s.paused {
+            return;
+        }
+        const API: &str = "https://thefinals-data.eggers-kian.workers.dev";
+        if self.s.server_warn && !self.s.server_regions.is_empty() && self.srv_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+            self.srv_at = Some(Instant::now());
+            let get = |q: &str| {
+                crate::net::get_text_within(&format!("{API}/v1/ping/status{q}"), Duration::from_secs(8))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            };
+            if let (Some(mine), Some(all)) = (get("?country=me"), get("")) {
+                let states = crate::alerts::region_states(&mine, &all);
+                for t in crate::alerts::server_toasts(&states, &self.s.server_regions, &mut self.srv_failing) {
+                    crate::log::log(format!("server warning: {} {}", t["kicker"], t["side"]));
+                    (self.out)(Out::Toast(t));
+                }
+            }
+        }
+        if self.s.season_remind && self.discovered.is_some() && self.season_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
+            self.season_at = Some(Instant::now());
+            let Some(seasons) = crate::net::get_text_within(&format!("{}/data/seasons.json", crate::site()), Duration::from_secs(8))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            else {
+                return;
+            };
+            let standing = self
+                .tracked()
+                .into_iter()
+                .find(|t| t.info.ranked())
+                .and_then(|t| t.now.as_ref())
+                .map(|n| (embark::league_name(n.league).to_string(), n.score, self.ruby_cut));
+            if let Some((key, t)) = crate::alerts::season_toast(&seasons, now_s(), &self.reminded, standing) {
+                crate::log::log(format!("season reminder {key}"));
+                self.reminded.push(key);
+                crate::alerts::save_reminded(&self.reminded);
+                (self.out)(Out::Toast(t));
+            }
+        }
     }
 
     fn rank_toast(&mut self, why: &str) {

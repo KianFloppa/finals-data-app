@@ -52,6 +52,13 @@ Written in Rust.
   endpoints answered, plus the app version, to the public status page (https://thefinals-data.pages.dev/servers/). No
   name, no Embark ID; the service keeps only the country Cloudflare sees, never the IP. The endpoint list now comes from
   the status service first (`/v1/ping/servers`), so endpoints other players found answering are tried first.
+- **Server warnings (1.3.0, off by default):** pick the regions you play on (app settings, Warnings). While THE FINALS
+  runs, the app reads the public server status every 5 minutes and shows a pop-up when a picked region is Failing there,
+  and one when it answers normally again. It only reads the status page's numbers; nothing is sent.
+- **Season end reminders (1.3.0):** a pop-up 7 days and 1 day before the season ends, with how far you are from the Ruby
+  cut-off. Says "estimate" until Embark announces the end date (the date comes from the site's seasons.json).
+- **Tray menu (1.3.0):** Server status, Ping test and Game settings open those pages, and "Pause pop-ups for 1 hour"
+  turns pop-ups back on by itself (also after a restart).
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
