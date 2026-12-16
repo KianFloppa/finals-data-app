@@ -22,6 +22,7 @@ mod settings;
 mod signals;
 mod stream;
 mod system;
+mod traymenu;
 mod update;
 mod watch;
 
@@ -73,6 +74,24 @@ pub enum UserEvent {
     UpdateChecked(Result<Option<update::UpdateInfo>, String>),
     /// 1.3.0: the 1-hour pause from the tray may be over (checked against Settings::pause_until).
     Unpause,
+    /// 1.3.1: a pick in the custom tray menu (Windows)
+    TrayPick(TrayAction),
+}
+
+/// What a tray menu item does (the custom menu on Windows and the system menu on Linux do the same)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrayAction {
+    Open,
+    Settings,
+    ShowRank,
+    Servers,
+    Ping,
+    Game,
+    /// pause on (true) or off (false), without a timer
+    Pause(bool),
+    PauseHour,
+    Update,
+    Exit,
 }
 
 struct MainWindow {
@@ -282,6 +301,34 @@ impl App {
     }
 
     /// 1.3.0: wakes the app when a timed pause ends (a thread that sleeps, no polling).
+    /// A tray menu pick (custom menu on Windows, system menu on Linux)
+    fn tray_action(&mut self, target: &EventLoopWindowTarget<UserEvent>, cf: &mut ControlFlow, a: TrayAction) {
+        match a {
+            TrayAction::Open => self.open_main(target, ""),
+            TrayAction::Settings => self.open_main(target, "/app/"),
+            TrayAction::ShowRank => {
+                let _ = self.watch_tx.send(watch::Cmd::ShowRank);
+            }
+            TrayAction::Pause(on) => {
+                // the normal pause has no timer (it clears a running 1-hour pause too)
+                let s = Settings { paused: on, pause_until: 0, ..self.s.clone() };
+                self.apply(s);
+            }
+            TrayAction::PauseHour => {
+                let s = Settings { paused: true, pause_until: watch::now_s() + 3600, ..self.s.clone() };
+                self.apply(s);
+                self.unpause_timer();
+                self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Pop-ups paused",
+                    "lines":["Pop-ups are paused for 1 hour, then they turn back on by themselves"],"league":"","sound":""}));
+            }
+            TrayAction::Servers => self.open_main(target, "/servers/"),
+            TrayAction::Ping => self.open_main(target, "/app/ping/"),
+            TrayAction::Game => self.open_main(target, "/app/game/"),
+            TrayAction::Update => self.install_update(target),
+            TrayAction::Exit => *cf = ControlFlow::Exit,
+        }
+    }
+
     fn unpause_timer(&self) {
         if self.s.paused && self.s.pause_until > 0 {
             let wait = self.s.pause_until.saturating_sub(watch::now_s());
@@ -926,41 +973,74 @@ fn main() {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
                     app.open_main(target, "");
                 }
+                // Windows: the custom menu (same look as Floppa StreamChat's and Floppa Studio's) at the mouse
+                #[cfg(windows)]
+                if let TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } = e {
+                    if let Some(t) = &app.tray {
+                        let list = tray_items(t, app.s.paused);
+                        let actions: Vec<TrayAction> = list.iter().map(|x| x.1).collect();
+                        let items = list.into_iter().map(|x| x.0).collect();
+                        let p = Mutex::new(app.proxy.clone());
+                        traymenu::show(position.x as i32, position.y as i32, items, Arc::new(move |i| {
+                            if let Some(a) = actions.get(i) {
+                                let _ = p.lock().unwrap().send_event(UserEvent::TrayPick(*a));
+                            }
+                        }));
+                    }
+                }
             }
+            Event::UserEvent(UserEvent::TrayPick(a)) => app.tray_action(target, cf, a),
             Event::UserEvent(UserEvent::Menu(e)) => {
                 let Some(t) = &app.tray else { return };
                 let id = e.id();
-                if id == t.open.id() {
-                    app.open_main(target, "");
+                let a = if id == t.open.id() {
+                    TrayAction::Open
                 } else if id == t.settings.id() {
-                    app.open_main(target, "/app/");
+                    TrayAction::Settings
                 } else if id == t.show.id() {
-                    let _ = app.watch_tx.send(watch::Cmd::ShowRank);
+                    TrayAction::ShowRank
                 } else if id == t.pause.id() {
-                    // the normal pause has no timer (it clears a running 1-hour pause too)
-                    let s = Settings { paused: t.pause.is_checked(), pause_until: 0, ..app.s.clone() };
-                    app.apply(s);
+                    TrayAction::Pause(t.pause.is_checked())
                 } else if id == t.pause_hour.id() {
-                    let s = Settings { paused: true, pause_until: watch::now_s() + 3600, ..app.s.clone() };
-                    app.apply(s);
-                    app.unpause_timer();
-                    app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Pop-ups paused",
-                        "lines":["Pop-ups are paused for 1 hour, then they turn back on by themselves"],"league":"","sound":""}));
+                    TrayAction::PauseHour
                 } else if id == t.servers.id() {
-                    app.open_main(target, "/servers/");
+                    TrayAction::Servers
                 } else if id == t.ping.id() {
-                    app.open_main(target, "/app/ping/");
+                    TrayAction::Ping
                 } else if id == t.game.id() {
-                    app.open_main(target, "/app/game/");
+                    TrayAction::Game
                 } else if id == t.update.id() {
-                    app.install_update(target);
+                    TrayAction::Update
                 } else if id == t.quit.id() {
-                    *cf = ControlFlow::Exit;
-                }
+                    TrayAction::Exit
+                } else {
+                    return;
+                };
+                app.tray_action(target, cf, a);
             }
             _ => {}
         }
     });
+}
+
+/// The custom tray menu's items (Windows), in the order of the system menu on Linux
+#[cfg(windows)]
+fn tray_items(t: &TrayParts, paused: bool) -> Vec<(traymenu::Item, TrayAction)> {
+    let it = |label: String, line_above: bool, a: TrayAction| (traymenu::Item { label, line_above }, a);
+    vec![
+        it("Open FINALS DATA".into(), false, TrayAction::Open),
+        it("Overlay settings".into(), false, TrayAction::Settings),
+        it("Show my rank now".into(), false, TrayAction::ShowRank),
+        it("Server status".into(), true, TrayAction::Servers),
+        it("Ping test".into(), false, TrayAction::Ping),
+        it("Game settings".into(), false, TrayAction::Game),
+        // no check marks in the custom menu: the item says what it does
+        it(if paused { "Turn pop-ups back on".into() } else { "Pause pop-ups".into() }, true, TrayAction::Pause(!paused)),
+        it("Pause pop-ups for 1 hour".into(), false, TrayAction::PauseHour),
+        // the same text as the system menu item ("Version x: check for updates", "...: up to date", "Update from ...")
+        it(t.update.text(), true, TrayAction::Update),
+        it("Exit".into(), false, TrayAction::Exit),
+    ]
 }
 
 /// The tray icon's text: the version, and whether pop-ups are paused (easy to miss otherwise).
@@ -982,18 +1062,25 @@ fn make_tray() -> Option<TrayParts> {
     let ping = MenuItem::new("Ping test", true, None);
     let game = MenuItem::new("Game settings", true, None);
     let update = MenuItem::new(format!("Version {}: check for updates", update::VERSION), true, None);
-    let quit = MenuItem::new("Quit", true, None);
+    // "Exit" like Floppa StreamChat and Floppa Studio (and Windows apps in general)
+    let quit = MenuItem::new("Exit", true, None);
     let menu = Menu::new();
-    // Update and Pause are far apart (they used to sit next to each other and got mixed up)
+    // the same order as Floppa StreamChat's and Floppa Studio's menus: the app first, Check for updates and Exit at the
+    // bottom (a line keeps Update apart from Pause, they used to sit next to each other and got mixed up)
     menu.append_items(&[
         &open, &settings, &show, &PredefinedMenuItem::separator(), &servers, &ping, &game, &PredefinedMenuItem::separator(),
-        &update, &PredefinedMenuItem::separator(), &pause, &pause_hour, &PredefinedMenuItem::separator(), &quit,
+        &pause, &pause_hour, &PredefinedMenuItem::separator(), &update, &quit,
     ])
     .ok()?;
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
     let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+    let builder = TrayIconBuilder::new();
+    // Windows: no system menu; a right click opens the custom one (traymenu.rs)
+    #[cfg(not(windows))]
+    let builder = builder.with_menu(Box::new(menu));
+    #[cfg(windows)]
+    let _ = menu;
+    let tray = builder
         .with_menu_on_left_click(false)
         .with_tooltip(tray_tip(Settings::load().paused))
         .with_icon(icon)
