@@ -110,6 +110,8 @@ struct App {
     game_running: bool,
     hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
     hotkey_on: bool,
+    /// Last automatic ping test for the server status page (ping.rs, "Help the server status page").
+    last_share: Option<std::time::Instant>,
 }
 
 /// Ctrl+Shift+F9: show my rank (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook).
@@ -149,6 +151,27 @@ fn init_script() -> String {
 }
 
 impl App {
+    /// One region ping test on its own thread (one at a time). With "Help the server status page" on, the result is
+    /// also sent to the status service; `auto` tests (every 10 minutes while the game runs) do only that.
+    fn start_ping(&mut self, auto: bool) {
+        if self.pinging {
+            return;
+        }
+        self.pinging = true;
+        if auto {
+            self.last_share = Some(std::time::Instant::now());
+        }
+        let share = self.s.share_ping;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = ping::run(&site());
+            if share {
+                ping::report(&r);
+            }
+            let _ = proxy.send_event(UserEvent::Ping(r));
+        });
+    }
+
     fn open_main(&mut self, target: &EventLoopWindowTarget<UserEvent>, path: &str) {
         if let Some(m) = &self.main {
             m.window.set_visible(true);
@@ -444,14 +467,7 @@ impl App {
             }
             "ping" => {
                 // region ping test (ping.rs): a few seconds on its own thread, one test at a time
-                if !self.pinging {
-                    self.pinging = true;
-                    let proxy = self.proxy.clone();
-                    std::thread::spawn(move || {
-                        let r = ping::run(&site());
-                        let _ = proxy.send_event(UserEvent::Ping(r));
-                    });
-                }
+                self.start_ping(false);
             }
             "checkupdate" => self.check_update_now(),
             "resetsession" => {
@@ -692,6 +708,7 @@ fn main() {
         announced: None,
         announce_later: false,
         game_running: false,
+        last_share: None,
         hotkeys: None,
         hotkey_on: false,
     };
@@ -788,6 +805,10 @@ fn main() {
                 }
                 let running = st["game"] == true;
                 let closed_now = app.game_running && !running;
+                // "Help the server status page": one quiet test every 10 minutes while THE FINALS runs
+                if running && app.s.share_ping && app.last_share.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(600)) {
+                    app.start_ping(true);
+                }
                 app.game_running = running;
                 app.status = st;
                 app.push_state();

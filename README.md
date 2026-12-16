@@ -47,6 +47,11 @@ Written in Rust.
   UDP packet the game uses to measure regions (to port 7600 on each region's ping endpoints), 4 times to up to 3
   endpoints per region, only when you press the button. The endpoint list comes from the site (`/data/ping-servers.json`)
   so it can change without an update; a copy is built in. Probe format and first list: FinalsPing (MIT, see License).
+- **Help the server status page (1.2.0, off by default):** once switched on, the app runs the same ping test every 10
+  minutes while THE FINALS runs (and after each test you start) and sends per region the ping, lost tries and which
+  endpoints answered, plus the app version, to the public status page (https://thefinals-data.pages.dev/servers/). No
+  name, no Embark ID; the service keeps only the country Cloudflare sees, never the IP. The endpoint list now comes from
+  the status service first (`/v1/ping/servers`), so endpoints other players found answering are tried first.
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
@@ -115,7 +120,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
 | Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |
-| Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button. Never to your match server, never part of the game's own traffic |
+| Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button or, with "Help the server status page" switched on, every 10 minutes while the game runs. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
 

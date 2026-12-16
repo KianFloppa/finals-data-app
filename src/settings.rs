@@ -57,6 +57,9 @@ pub struct Settings {
     pub stream: bool,
     /// Ctrl+Shift+F9 shows your rank as a pop-up, also in game (a normal system hotkey, no keyboard hook).
     pub hotkey: bool,
+    /// Help the server status page (1.2.0): send region pings (no name, no ID, no IP stored) every 10 minutes while
+    /// THE FINALS runs and after each ping test. Off until the player turns it on.
+    pub share_ping: bool,
 }
 
 impl Default for Settings {
@@ -93,6 +96,7 @@ impl Default for Settings {
             detect_toast: true,
             stream: true,
             hotkey: true,
+            share_ping: false,
         }
     }
 }

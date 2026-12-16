@@ -8,6 +8,11 @@
 //! Probe format and the first endpoint list: FinalsPing (MIT, Copyright (c) 2026 FinalsPing contributors,
 //! https://github.com/thba7/FinalsPing). Regions: Google Cloud's published IP ranges. The list comes from the site
 //! (`/data/ping-servers.json`) so it can change without an app update; the copy built into the app is the fallback.
+//!
+//! 1.2.0: the list comes first from the server status service (`/v1/ping/servers`, endpoints other players' apps found
+//! answering in the last day first). With "Help the server status page" on, `report` sends the result there: per region
+//! the ping, the lost tries and which endpoints answered. No name, no Embark ID; the service keeps only the country
+//! Cloudflare sees, never the IP address (https://thefinals-data.pages.dev/privacy/).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,13 +87,16 @@ fn probe(addr: SocketAddr) -> Option<f64> {
     None
 }
 
+const API: &str = "https://thefinals-data.eggers-kian.workers.dev";
+
 fn load_list(site: &str) -> (List, &'static str) {
-    let url = format!("{site}/data/ping-servers.json");
-    if let Ok(text) = crate::net::get_text_within(&url, Duration::from_secs(8))
-        && let Ok(l) = serde_json::from_str::<List>(&text)
-        && !l.regions.is_empty()
-    {
-        return (l, "site");
+    for (url, from) in [(format!("{API}/v1/ping/servers"), "service"), (format!("{site}/data/ping-servers.json"), "site")] {
+        if let Ok(text) = crate::net::get_text_within(&url, Duration::from_secs(8))
+            && let Ok(l) = serde_json::from_str::<List>(&text)
+            && !l.regions.is_empty()
+        {
+            return (l, from);
+        }
     }
     (
         serde_json::from_str(BUILT_IN).expect("built-in ping list"),
@@ -106,6 +114,7 @@ pub fn run(site: &str) -> Value {
         .map(|r| {
             std::thread::spawn(move || {
                 let mut best: Option<(String, Vec<f64>, usize)> = None; // host, answers, probes sent
+                let mut alive: Vec<String> = Vec::new(); // endpoints that answered at least once
                 for host in r.hosts.iter().take(HOSTS_PER_REGION) {
                     let Ok(ip) = host.parse::<std::net::IpAddr>() else { continue };
                     let addr = SocketAddr::new(ip, port);
@@ -118,6 +127,9 @@ pub fn run(site: &str) -> Value {
                             got.push(ms);
                         }
                     }
+                    if !got.is_empty() {
+                        alive.push(host.clone());
+                    }
                     let better = match &best {
                         None => true,
                         Some((_, b, _)) => median(&got).unwrap_or(f64::MAX) < median(b).unwrap_or(f64::MAX),
@@ -127,7 +139,7 @@ pub fn run(site: &str) -> Value {
                     }
                 }
                 let (host, got, sent) = best.unwrap_or_default();
-                let mut v = json!({"id": r.id, "name": r.name, "group": r.group, "host": host,
+                let mut v = json!({"id": r.id, "name": r.name, "group": r.group, "host": host, "alive": alive,
                                    "loss": ((sent - got.len()) * 100).checked_div(sent).unwrap_or(100)});
                 if let Some(m) = median(&got) {
                     let lo = got.iter().cloned().fold(f64::MAX, f64::min);
@@ -149,6 +161,31 @@ pub fn run(site: &str) -> Value {
     ));
     json!({"at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
            "list": from, "regions": regions})
+}
+
+/// Sends one result to the server status page (only called when the player turned the setting on). Returns whether the
+/// service took it.
+pub fn report(result: &Value) -> bool {
+    let regions: Vec<Value> = result["regions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| json!({"id": r["id"], "ms": r.get("ms").cloned().unwrap_or(Value::Null), "loss": r["loss"], "alive": r["alive"]}))
+                .collect()
+        })
+        .unwrap_or_default();
+    if regions.is_empty() {
+        return false;
+    }
+    let body = json!({"v": env!("CARGO_PKG_VERSION"), "regions": regions}).to_string();
+    let ok = crate::net::agent()
+        .post(&format!("{API}/v1/ping/report"))
+        .header("content-type", "application/json")
+        .send(body.as_str())
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    crate::log::log(format!("server status report: {}", if ok { "sent" } else { "not taken" }));
+    ok
 }
 
 fn median(v: &[f64]) -> Option<f64> {
