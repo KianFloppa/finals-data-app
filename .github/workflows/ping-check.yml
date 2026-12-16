@@ -23,3 +23,28 @@ jobs:
         run: |
           ./FinalsData --ping-test | tee ping.json
           python3 -c "import json;r=json.load(open('ping.json'));ok=[x for x in r['regions'] if 'ms' in x];print(len(ok),'of',len(r['regions']),'regions answered');[print(x['group'],'|',x['name'],'|',x.get('ms','no answer'),'ms') for x in r['regions']];assert ok,'no region answered'"
+      - name: Every endpoint in the site's list, one by one (which ones still answer)
+        if: always()
+        run: |
+          curl -sSfL -o list.json https://thefinals-data.pages.dev/data/ping-servers.json
+          python3 - <<'PY'
+          import json, os, socket, time
+          Q, R = b"QLKN\x00\x00\x00\x09", b"QLKN\x00\x01\x00\x19"
+          def probe(ip):
+              best = None
+              for _ in range(3):
+                  t = os.urandom(4); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.0)
+                  try:
+                      a = time.perf_counter(); s.sendto(Q + t + os.urandom(5), (ip, 7600)); d, src = s.recvfrom(256)
+                      if len(d) == 33 and d[:8] == R and d[8:12] == t:
+                          ms = (time.perf_counter() - a) * 1000; best = ms if best is None else min(best, ms)
+                  except OSError: pass
+                  finally: s.close()
+              return best
+          alive = {}
+          for r in json.load(open("list.json"))["regions"]:
+              for h in r["hosts"]:
+                  ms = probe(h); print(r["id"], h, "%.0f ms" % ms if ms else "no answer")
+                  if ms: alive.setdefault(r["id"], []).append(h)
+          print("ALIVE " + json.dumps(alive))
+          PY
