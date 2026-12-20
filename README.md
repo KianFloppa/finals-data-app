@@ -106,10 +106,12 @@ is expected. Only players in a board's top 10,000 can be shown; that is all Emba
 
 ## Is it allowed?
 
-Embark's [Anti-Cheat FAQ](https://id.embark.games/the-finals/support/faq/44-anti-cheat-policy-faq) (last updated
-2025-07-17, checked 2026-12-14) allows overlays and game assistants only if they do not interfere with gameplay or give an
-unfair advantage; the [Fair Play Guidelines](https://id.embark.games/support/faq/76-the-finals-fair-play-guidelines) ban
-overlays that alter the gameplay experience. The rank pop-ups show only your own public leaderboard rank after matches,
+Embark's [Ban & Enforcement Policy](https://id.embark.games/the-finals/support/faq/200-ban-enforcement-policy) (last updated 2026-07-08, checked
+2026-12-20) bans cheats and third-party tools that affect gameplay, and warns that external software that interacts with
+the game, even unintentionally, may trigger anti-cheat violations. Its [System Integrity Violation](https://id.embark.games/the-finals/support/faq/78-system-integrity-violation)
+page advises closing custom overlays and other non-essential tools when an anti-cheat message appears. (The older
+Anti-Cheat FAQ and Fair Play Guidelines pages, which said overlays may be allowed if they do not alter gameplay, are no
+longer online.) The rank pop-ups show only your own public leaderboard rank after matches,
 in a separate window, and change nothing in the game. **Lobby ranks** shows other players' ranks during a match, which
 Embark could see as an advantage, so it is off by default and marked experimental. No app can promise zero risk:
 Embark has the final word on what is fair.
