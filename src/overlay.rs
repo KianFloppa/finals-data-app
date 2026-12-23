@@ -124,6 +124,11 @@ pub fn create(
         wb = wb.with_skip_taskbar(true).with_rgba_visual(true).with_app_paintable(true);
     }
     let window = wb.build(target).map_err(|e| e.to_string())?;
+    // Linux: "always on top" alone, or a notification window, stays behind a fullscreen game in KWin. Its
+    // on-screen-display layer (volume bar and the like) is above it; other desktops see a notification window.
+    // Set before the window is first shown.
+    #[cfg(target_os = "linux")]
+    on_screen_display(&window);
     // Windows: click-through right away. Linux: only once the window exists on screen (see show_no_focus),
     // GTK has nothing to apply it to before that.
     #[cfg(windows)]
@@ -157,6 +162,29 @@ pub fn create(
     let o = Overlay { kind, window, webview, visible: false };
     o.load_custom_sounds();
     Ok(o)
+}
+
+#[cfg(target_os = "linux")]
+fn on_screen_display(window: &tao::window::Window) {
+    use gtk::prelude::{Cast as _, GtkWindowExt as _, WidgetExt as _};
+    use tao::platform::unix::WindowExtUnix as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let w = window.gtk_window();
+    w.set_type_hint(gtk::gdk::WindowTypeHint::Notification);
+    w.realize();
+    // None on a pure Wayland window: nothing to do then
+    let Some(x) = w.window().and_then(|g| g.downcast::<gdkx11::X11Window>().ok()) else { return };
+    let id = x.xid() as u32;
+    gtk::gdk::Display::default().inspect(|d| d.sync()); // GTK's own type is on the server before ours replaces it
+    let Ok((conn, _)) = x11rb::connect(None) else { return };
+    let atom = |n: &str| conn.intern_atom(false, n.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let (Some(kind), Some(osd), Some(note)) =
+        (atom("_NET_WM_WINDOW_TYPE"), atom("_KDE_NET_WM_WINDOW_TYPE_ON_SCREEN_DISPLAY"), atom("_NET_WM_WINDOW_TYPE_NOTIFICATION"))
+    else {
+        return;
+    };
+    let _ = conn.change_property32(PropMode::REPLACE, id, kind, AtomEnum::ATOM, &[osd, note]).map(|c| c.check());
 }
 
 impl Overlay {
@@ -267,6 +295,24 @@ impl Overlay {
             PANEL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         show_no_focus(&self.window);
+        #[cfg(target_os = "linux")]
+        self.hold_position();
+    }
+
+    /// KWin puts a new on-screen-display window in the middle of the screen itself; once the window is up, it
+    /// takes the chosen corner.
+    #[cfg(target_os = "linux")]
+    fn hold_position(&self) {
+        use gtk::prelude::GtkWindowExt as _;
+        use tao::platform::unix::WindowExtUnix as _;
+        let Some((x, y, _, _)) = OWN_RECTS.lock().unwrap()[slot(self.kind)] else { return };
+        for ms in [40, 250] {
+            let w = self.window.gtk_window().clone();
+            let sf = self.window.scale_factor().max(1.0);
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+                w.move_((x as f64 / sf) as i32, (y as f64 / sf) as i32);
+            });
+        }
     }
 
     pub fn hide(&mut self) {

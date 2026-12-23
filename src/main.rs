@@ -711,6 +711,13 @@ fn main() {
         unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
     }
 
+    // Wayland lets no window choose its place or stay above a fullscreen game. Through Xwayland it can, so the
+    // pop-ups work there (only our own windows; programs started from here keep their Wayland).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() && linuxtray::x_server() {
+        gtk::gdk::set_allowed_backends("x11");
+    }
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let just_updated = args.iter().any(|a| a == "--updated");
