@@ -23,6 +23,10 @@ mod signals;
 mod stream;
 mod system;
 mod traymenu;
+#[cfg(target_os = "linux")]
+mod linuxtray;
+#[cfg(target_os = "linux")]
+mod traymenu_linux;
 mod update;
 mod watch;
 
@@ -36,7 +40,7 @@ use std::time::Duration;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Icon, Window, WindowBuilder};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
@@ -65,9 +69,9 @@ pub enum UserEvent {
     /// Result of the region ping test (ping.rs), for the site's page.
     Ping(Value),
     OverlayIdle(overlay::Kind),
+    #[cfg(windows)]
     Tray(TrayIconEvent),
     Hotkey,
-    Menu(MenuEvent),
     Show,
     Update(Option<update::UpdateInfo>, bool),
     /// Result of "Check for updates" (tray or settings page).
@@ -78,7 +82,7 @@ pub enum UserEvent {
     TrayPick(TrayAction),
 }
 
-/// What a tray menu item does (the custom menu on Windows and the system menu on Linux do the same)
+/// What a tray menu item does
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayAction {
     Open,
@@ -100,18 +104,38 @@ struct MainWindow {
 }
 
 struct TrayParts {
-    _icon: TrayIcon,
-    open: MenuItem,
-    show: MenuItem,
-    settings: MenuItem,
-    pause: CheckMenuItem,
-    /// 1.3.0
-    pause_hour: MenuItem,
-    servers: MenuItem,
-    ping: MenuItem,
-    game: MenuItem,
-    update: MenuItem,
-    quit: MenuItem,
+    #[cfg(windows)]
+    icon: TrayIcon,
+    #[cfg(target_os = "linux")]
+    icon: linuxtray::Tray,
+    state: Arc<Mutex<TrayState>>,
+}
+
+/// What the menu's words depend on
+#[derive(Clone)]
+struct TrayState {
+    paused: bool,
+    /// "Version x: check for updates", "...: up to date" or "Update from ..."
+    update: String,
+}
+
+impl TrayParts {
+    fn set_paused(&self, paused: bool) {
+        self.state.lock().unwrap().paused = paused;
+        let _ = self.icon.set_tooltip(
+            #[cfg(windows)]
+            Some(tray_tip(paused)),
+            #[cfg(target_os = "linux")]
+            &tray_tip(paused),
+        );
+        #[cfg(target_os = "linux")]
+        self.icon.refresh();
+    }
+    fn set_update(&self, text: String) {
+        self.state.lock().unwrap().update = text;
+        #[cfg(target_os = "linux")]
+        self.icon.refresh();
+    }
 }
 
 struct App {
@@ -201,6 +225,12 @@ impl App {
 
     fn open_main(&mut self, target: &EventLoopWindowTarget<UserEvent>, path: &str) {
         if let Some(m) = &self.main {
+            // Wayland lets no window come back from minimized or to the front by itself (it only blinks in the taskbar);
+            // one that is shown anew does
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() && !m.window.is_focused() {
+                m.window.set_visible(false);
+            }
             m.window.set_visible(true);
             m.window.set_minimized(false);
             m.window.set_focus();
@@ -347,8 +377,7 @@ impl App {
                 self.update_msg = format!("Could not change start with the computer: {e}");
             }
         if let Some(t) = &self.tray {
-            t.pause.set_checked(new.paused);
-            let _ = t._icon.set_tooltip(Some(tray_tip(new.paused)));
+            t.set_paused(new.paused);
         }
         self.s = new;
         self.sync_hotkey();
@@ -747,12 +776,10 @@ fn main() {
             })
             .ok();
     }
+    #[cfg(windows)]
     {
         let p = proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |e| { let _ = p.send_event(UserEvent::Tray(e)); }));
-        let p = proxy.clone();
-        let p = Mutex::new(p);
-        MenuEvent::set_event_handler(Some(Arc::new(move |e| { let _ = p.lock().unwrap().send_event(UserEvent::Menu(e)); })));
     }
 
     let first_run = s.player.is_empty();
@@ -785,7 +812,7 @@ fn main() {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 log::log(format!("FINALS DATA {} started", update::VERSION));
-                app.tray = make_tray();
+                app.tray = make_tray(app.s.paused, &app.proxy);
                 // a 1-hour pause from before a restart: end it now if it is over, else wake up when it is
                 if app.s.paused && app.s.pause_until > 0 {
                     if watch::now_s() >= app.s.pause_until {
@@ -923,7 +950,7 @@ fn main() {
             Event::UserEvent(UserEvent::Update(u, _)) => {
                 if let Some(info) = u {
                     if let Some(t) = &app.tray {
-                        t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
+                        t.set_update(format!("Update from {} to {}", update::VERSION, info.version));
                     }
                     app.update = Some(info);
                     app.install_when_idle(); // returns only if the app is in use or the update failed
@@ -936,14 +963,14 @@ fn main() {
                     Ok(Some(info)) => {
                         // the player asked: install right away
                         if let Some(t) = &app.tray {
-                            t.update.set_text(format!("Update from {} to {}", update::VERSION, info.version));
+                            t.set_update(format!("Update from {} to {}", update::VERSION, info.version));
                         }
                         app.update = Some(info);
                         app.install_update(target); // returns only if it failed (it says why)
                     }
                     Ok(None) => {
                         if let Some(t) = &app.tray {
-                            t.update.set_text(format!("Version {}: up to date", update::VERSION));
+                            t.set_update(format!("Version {}: up to date", update::VERSION));
                         }
                         app.update_msg = format!("You have the newest version ({}).", update::VERSION);
                         app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Up to date",
@@ -969,15 +996,15 @@ fn main() {
                 log::log("hotkey Ctrl+Shift+F9");
                 let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
             }
+            #[cfg(windows)]
             Event::UserEvent(UserEvent::Tray(e)) => {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
                     app.open_main(target, "");
                 }
-                // Windows: the custom menu (same look as Floppa StreamChat's and Floppa Studio's) at the mouse
-                #[cfg(windows)]
+                // the custom menu (same look as Floppa StreamChat's and Floppa Studio's) at the mouse
                 if let TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } = e {
                     if let Some(t) = &app.tray {
-                        let list = tray_items(t, app.s.paused);
+                        let list = tray_items(&t.state.lock().unwrap());
                         let actions: Vec<TrayAction> = list.iter().map(|x| x.1).collect();
                         let items = list.into_iter().map(|x| x.0).collect();
                         let p = Mutex::new(app.proxy.clone());
@@ -990,42 +1017,14 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::TrayPick(a)) => app.tray_action(target, cf, a),
-            Event::UserEvent(UserEvent::Menu(e)) => {
-                let Some(t) = &app.tray else { return };
-                let id = e.id();
-                let a = if id == t.open.id() {
-                    TrayAction::Open
-                } else if id == t.settings.id() {
-                    TrayAction::Settings
-                } else if id == t.show.id() {
-                    TrayAction::ShowRank
-                } else if id == t.pause.id() {
-                    TrayAction::Pause(t.pause.is_checked())
-                } else if id == t.pause_hour.id() {
-                    TrayAction::PauseHour
-                } else if id == t.servers.id() {
-                    TrayAction::Servers
-                } else if id == t.ping.id() {
-                    TrayAction::Ping
-                } else if id == t.game.id() {
-                    TrayAction::Game
-                } else if id == t.update.id() {
-                    TrayAction::Update
-                } else if id == t.quit.id() {
-                    TrayAction::Exit
-                } else {
-                    return;
-                };
-                app.tray_action(target, cf, a);
-            }
             _ => {}
         }
     });
 }
 
-/// The custom tray menu's items (Windows), in the order of the system menu on Linux
-#[cfg(windows)]
-fn tray_items(t: &TrayParts, paused: bool) -> Vec<(traymenu::Item, TrayAction)> {
+/// The tray menu: the app first, Check for updates and Exit at the bottom, like Floppa StreamChat and Floppa Studio
+/// (a line keeps Update apart from Pause, they used to sit next to each other and got mixed up)
+fn tray_items(t: &TrayState) -> Vec<(traymenu::Item, TrayAction)> {
     let it = |label: String, line_above: bool, a: TrayAction| (traymenu::Item { label, line_above }, a);
     vec![
         it("Open FINALS DATA".into(), false, TrayAction::Open),
@@ -1035,10 +1034,9 @@ fn tray_items(t: &TrayParts, paused: bool) -> Vec<(traymenu::Item, TrayAction)> 
         it("Ping test".into(), false, TrayAction::Ping),
         it("Game settings".into(), false, TrayAction::Game),
         // no check marks in the custom menu: the item says what it does
-        it(if paused { "Turn pop-ups back on".into() } else { "Pause pop-ups".into() }, true, TrayAction::Pause(!paused)),
+        it(if t.paused { "Turn pop-ups back on".into() } else { "Pause pop-ups".into() }, true, TrayAction::Pause(!t.paused)),
         it("Pause pop-ups for 1 hour".into(), false, TrayAction::PauseHour),
-        // the same text as the system menu item ("Version x: check for updates", "...: up to date", "Update from ...")
-        it(t.update.text(), true, TrayAction::Update),
+        it(t.update.clone(), true, TrayAction::Update),
         it("Exit".into(), false, TrayAction::Exit),
     ]
 }
@@ -1052,39 +1050,31 @@ fn tray_tip(paused: bool) -> String {
     }
 }
 
-fn make_tray() -> Option<TrayParts> {
-    let open = MenuItem::new("Open FINALS DATA", true, None);
-    let show = MenuItem::new("Show my rank now", true, None);
-    let settings = MenuItem::new("Overlay settings", true, None);
-    let pause = CheckMenuItem::new("Pause pop-ups", true, Settings::load().paused, None);
-    let pause_hour = MenuItem::new("Pause pop-ups for 1 hour", true, None);
-    let servers = MenuItem::new("Server status", true, None);
-    let ping = MenuItem::new("Ping test", true, None);
-    let game = MenuItem::new("Game settings", true, None);
-    let update = MenuItem::new(format!("Version {}: check for updates", update::VERSION), true, None);
-    // "Exit" like Floppa StreamChat and Floppa Studio (and Windows apps in general)
-    let quit = MenuItem::new("Exit", true, None);
-    let menu = Menu::new();
-    // the same order as Floppa StreamChat's and Floppa Studio's menus: the app first, Check for updates and Exit at the
-    // bottom (a line keeps Update apart from Pause, they used to sit next to each other and got mixed up)
-    menu.append_items(&[
-        &open, &settings, &show, &PredefinedMenuItem::separator(), &servers, &ping, &game, &PredefinedMenuItem::separator(),
-        &pause, &pause_hour, &PredefinedMenuItem::separator(), &update, &quit,
-    ])
-    .ok()?;
+fn make_tray(paused: bool, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) -> Option<TrayParts> {
+    let state = Arc::new(Mutex::new(TrayState { paused, update: format!("Version {}: check for updates", update::VERSION) }));
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
-    let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
-    let builder = TrayIconBuilder::new();
-    // Windows: no system menu; a right click opens the custom one (traymenu.rs)
-    #[cfg(not(windows))]
-    let builder = builder.with_menu(Box::new(menu));
+    // no system menu: a right click opens the custom one (traymenu.rs)
     #[cfg(windows)]
-    let _ = menu;
-    let tray = builder
-        .with_menu_on_left_click(false)
-        .with_tooltip(tray_tip(Settings::load().paused))
-        .with_icon(icon)
-        .build()
-        .ok()?;
-    Some(TrayParts { _icon: tray, open, show, settings, pause, pause_hour, servers, ping, game, update, quit })
+    let icon = {
+        let _ = proxy;
+        let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
+        TrayIconBuilder::new().with_tooltip(tray_tip(paused)).with_icon(icon).build().ok()?
+    };
+    // KDE: the same custom menu; other desktops draw it themselves (linuxtray.rs)
+    #[cfg(target_os = "linux")]
+    let icon = {
+        let (s1, s2) = (state.clone(), state.clone());
+        let p = Mutex::new(proxy.clone());
+        let list = move || tray_items(&s1.lock().unwrap()).into_iter().map(|x| x.0).collect();
+        linuxtray::start("finals-data", &tray_tip(paused), rgba, 32, 32, Arc::new(list), Arc::new(move |c| {
+            let a = match c {
+                linuxtray::Click::Left => Some(TrayAction::Open),
+                linuxtray::Click::Item(i) => tray_items(&s2.lock().unwrap()).get(i).map(|x| x.1),
+            };
+            if let Some(a) = a {
+                let _ = p.lock().unwrap().send_event(UserEvent::TrayPick(a));
+            }
+        }))?
+    };
+    Some(TrayParts { icon, state })
 }

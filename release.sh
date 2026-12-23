@@ -5,7 +5,7 @@
 # Every installed copy updates itself from there (never while THE FINALS is running).
 # Usage: ./release.sh "what changed, in plain words"
 # Needs (once): rustup target add x86_64-pc-windows-msvc; cargo install cargo-xwin cargo-zigbuild; pip install ziglang;
-#               apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+#               apt install libwebkit2gtk-4.1-dev
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo test --release --quiet
