@@ -96,7 +96,12 @@ pub fn path() -> PathBuf {
         }
     }
     let candidates: Vec<PathBuf> = steams.iter().map(|s| s.join("steamapps/compatdata").join(STEAM_APP).join(tail)).collect();
-    candidates.iter().find(|p| p.exists()).cloned().unwrap_or_else(|| candidates[0].clone())
+    newest(&candidates).unwrap_or_else(|| candidates[0].clone())
+}
+
+/// The file changed last: with several Steam libraries, that is the one the game really uses.
+fn newest(all: &[PathBuf]) -> Option<PathBuf> {
+    all.iter().filter_map(|p| Some((std::fs::metadata(p).ok()?.modified().ok()?, p))).max_by_key(|(t, _)| *t).map(|(_, p)| p.clone())
 }
 
 fn data_dir() -> PathBuf {
@@ -179,7 +184,6 @@ pub fn value(d: &Def, raw: &str) -> Option<f64> {
 }
 
 /// (label, old value, new value) for every known setting that differs
-#[allow(dead_code)] // kept identical to Floppa Boost
 pub fn diff(cur: &Ini, want: &Ini) -> Vec<(&'static str, String, String)> {
     defs()
         .into_iter()
@@ -192,7 +196,6 @@ pub fn diff(cur: &Ini, want: &Ini) -> Vec<(&'static str, String, String)> {
 }
 
 /// copies only the known settings from `from` into `into` (keeps the game's own version and cache lines)
-#[allow(dead_code)] // kept identical to Floppa Boost
 pub fn merge(into: &mut Ini, from: &Ini) {
     for d in defs() {
         if let Some(v) = from.get(d.section, d.key) {
@@ -214,9 +217,70 @@ pub fn is_locked() -> bool {
 pub fn set_locked(on: bool) -> Result<(), String> {
     let p = path();
     let mut perm = std::fs::metadata(&p).map_err(|e| e.to_string())?.permissions();
+    #[cfg(unix)]
+    {
+        // only our own user may write again after unlocking (set_readonly(false) would let everyone)
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = perm.mode();
+        perm.set_mode(if on { mode & !0o222 } else { mode | 0o200 });
+    }
+    #[cfg(not(unix))]
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(on);
-    std::fs::set_permissions(&p, perm).map_err(|e| e.to_string())
+    std::fs::set_permissions(&p, perm).map_err(|e| e.to_string())?;
+    // some drives take the change without keeping it
+    if is_locked() == on { Ok(()) } else { Err(if on { "This drive can't lock files.".into() } else { "The file could not be unlocked.".into() }) }
+}
+
+/// The values that have to be in the file after the game closed: while it is locked, or after a save during a match.
+fn keep_path() -> PathBuf {
+    data_dir().join("keep.ini")
+}
+
+fn known(ini: &Ini) -> Ini {
+    let mut k = Ini::default();
+    merge(&mut k, ini);
+    k
+}
+
+/// The lock switch. Read-only alone does not stop a game that replaces the whole file, so the values are kept too
+/// and guard() puts them back.
+pub fn lock(on: bool) -> Result<(), String> {
+    let _ = std::fs::remove_file(data_dir().join("lock-until-closed"));
+    if on {
+        let ini = Ini::load(&path()).ok_or("The settings file was not found.")?;
+        std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
+        std::fs::write(keep_path(), known(&ini).text()).map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_file(keep_path());
+    }
+    set_locked(on)
+}
+
+/// While the game is closed: puts the kept values back if the game changed them, and ends a lock that was only for
+/// the running match. True when something had to be put back.
+pub fn guard() -> bool {
+    let once = data_dir().join("lock-until-closed");
+    let Some(keep) = Ini::load(&keep_path()) else { return auto_unlock() };
+    if running() {
+        return false;
+    }
+    let Some(mut cur) = Ini::load(&path()) else { return false };
+    let changed = !diff(&cur, &keep).is_empty();
+    if changed {
+        merge(&mut cur, &keep);
+        if set_locked(false).is_err() || std::fs::write(path(), cur.text()).is_err() {
+            return false;
+        }
+    }
+    if once.exists() {
+        let _ = std::fs::remove_file(&once);
+        let _ = std::fs::remove_file(keep_path());
+        let _ = set_locked(false);
+    } else if !is_locked() {
+        let _ = set_locked(true);
+    }
+    changed
 }
 
 fn running() -> bool {
@@ -249,24 +313,38 @@ pub fn save(ini: &Ini) -> Result<bool, String> {
     if was_locked {
         set_locked(false)?;
     }
+    let once = data_dir().join("lock-until-closed");
+    let stays = was_locked && !once.exists(); // locked by the switch, not only until the game closes
     let r = std::fs::write(&p, ini.text()).map_err(|e| e.to_string());
-    if was_locked || run {
-        set_locked(true)?;
+    // read it back: "saved" is only said when the values are really in the file
+    let r = r.and_then(|_| match Ini::load(&p) {
+        Some(now) if diff(&now, ini).is_empty() => Ok(()),
+        _ => Err("The values did not arrive in the settings file.".into()),
+    });
+    if r.is_ok() && (stays || run) {
+        let _ = std::fs::write(keep_path(), known(ini).text());
     }
-    if run {
-        let _ = std::fs::write(data_dir().join("lock-until-closed"), "1");
+    if run && !stays {
+        let _ = std::fs::write(&once, "1");
+    }
+    // the values are saved either way; guard() puts them back should the lock not hold
+    if stays || run {
+        let _ = set_locked(true);
     }
     r.map(|_| run)
 }
 
-/// Removes a lock that a save during a match set, once the game is closed. True when it unlocked.
-pub fn auto_unlock() -> bool {
+/// Removes a lock that a save during a match set, once the game is closed (by versions before 1.4.0, without kept values).
+fn auto_unlock() -> bool {
     let flag = data_dir().join("lock-until-closed");
     if !flag.exists() || running() {
         return false;
     }
     let _ = std::fs::remove_file(&flag);
-    is_locked() && set_locked(false).is_ok()
+    if is_locked() {
+        let _ = set_locked(false);
+    }
+    false
 }
 
 fn backups() -> Vec<PathBuf> {
@@ -404,6 +482,50 @@ mod tests {
         assert_eq!(i.get("ScalabilityGroups", "sg.ShadowQuality").as_deref(), Some("0"));
         assert_eq!(i.get("ScalabilityGroups", "sg.TextureQuality").as_deref(), Some("2"));
         assert_eq!(i.get("Other", "Foo").as_deref(), Some("1"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn linux_file_lock_and_guard() {
+        let home = std::env::temp_dir().join(format!("fd-gs-{}", std::process::id()));
+        let of = |steam: &str| home.join(steam).join("steamapps/compatdata/2073850/pfx/drive_c/users/steamuser/AppData/Local/Discovery/Saved/Config/WindowsClient/GameUserSettings.ini");
+        let old = of("old");
+        let file = of(".local/share/Steam");
+        let start = "[ScalabilityGroups]\r\nsg.ShadowQuality=3\r\n\r\n[/Script/EmbarkUserSettings.EmbarkGameUserSettings]\r\nFrameRateLimit=165.000000\r\nVersion=7\r\n";
+        for f in [&old, &file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, start).unwrap();
+        }
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(newest(&[old.clone(), home.join("none"), file.clone()]), Some(file.clone()));
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        assert_eq!(path(), file);
+        let get = |k: &str| Ini::load(&file).unwrap().get(SG, k);
+        let low: serde_json::Map<String, Value> = serde_json::from_value(json!({"sg.ShadowQuality": 0, "bRawInputEnabled": 1})).unwrap();
+        assert_eq!(save_values(&low), Ok(false));
+        assert_eq!(get("sg.ShadowQuality").as_deref(), Some("0"));
+        assert_eq!(Ini::load(&file).unwrap().get("/script/engine.inputsettings", "bRawInputEnabled").as_deref(), Some("True"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Version=7"));
+        // locked, and the game replaces the whole file anyway
+        lock(true).unwrap();
+        assert!(is_locked());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, start.replace("Version=7", "Version=8")).unwrap();
+        assert!(!is_locked());
+        assert!(guard());
+        assert_eq!(get("sg.ShadowQuality").as_deref(), Some("0"));
+        assert!(is_locked() && std::fs::read_to_string(&file).unwrap().contains("Version=8"));
+        assert!(!guard());
+        // saving while locked keeps the lock and the new value
+        let mid: serde_json::Map<String, Value> = serde_json::from_value(json!({"sg.ShadowQuality": 1})).unwrap();
+        assert_eq!(save_values(&mid), Ok(false));
+        assert!(is_locked() && !guard());
+        lock(false).unwrap();
+        assert!(!is_locked() && !guard());
+        assert_eq!(get("sg.ShadowQuality").as_deref(), Some("1"));
+        std::fs::remove_dir_all(&home).unwrap();
     }
     #[test]
     fn values_are_written_like_the_game_writes_them() {

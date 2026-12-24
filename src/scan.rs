@@ -989,11 +989,75 @@ fn half(px: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// The game's window as KDE's window manager sees it (raw pixels through a pipe). On Wayland an X11 picture of the
+/// screen is always black. KWin answers because our menu entry asks for it (system::menu_entry).
 #[cfg(target_os = "linux")]
-fn read_screen() -> Result<Vec<String>, String> {
+fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
+    use std::io::Read as _;
+    use zbus::zvariant::{Fd, OwnedValue, Value};
+    let err = |e: zbus::Error| e.to_string();
+    let conn = zbus::blocking::Connection::session().map_err(err)?;
+    let (mut read, write) = std::io::pipe().map_err(|e| e.to_string())?;
+    // read on its own thread, so a picture larger than the pipe never stalls
+    let reader = std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        read.read_to_end(&mut raw).map(|_| raw)
+    });
+    let options: HashMap<&str, Value> = HashMap::from([("native-resolution", Value::from(true))]);
+    let owned = std::os::fd::OwnedFd::from(write);
+    let reply = conn.call_method(
+        Some("org.kde.KWin"), "/org/kde/KWin/ScreenShot2", Some("org.kde.KWin.ScreenShot2"), "CaptureActiveWindow", &(options, Fd::from(&owned)),
+    );
+    drop(owned); // or the reader would never see the end
+    let reply = reply.map_err(err)?;
+    let info: HashMap<String, OwnedValue> = reply.body().deserialize().map_err(err)?;
+    drop(reply);
+    let num = |k: &str| info.get(k).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("no {k} in the answer"));
+    let (w, h, stride, format) = (num("width")? as usize, num("height")? as usize, num("stride")? as usize, num("format")?);
+    let raw = reader.join().map_err(|_| "reading the picture failed")?.map_err(|e| e.to_string())?;
+    Ok((bgra(&raw, w, h, stride, format)?, w as i32, h as i32))
+}
+
+/// Pixels in one of Qt's 32-bit picture formats as BGRA without padding.
+#[cfg(target_os = "linux")]
+fn bgra(raw: &[u8], w: usize, h: usize, stride: usize, format: u32) -> Result<Vec<u8>, String> {
+    let swap = match format {
+        4..=6 => false,  // RGB32, ARGB32, ARGB32 premultiplied
+        16..=18 => true, // RGBX8888, RGBA8888, RGBA8888 premultiplied
+        _ => return Err(format!("picture format {format} not known")),
+    };
+    if w == 0 || h == 0 || stride < w * 4 || raw.len() < stride * (h - 1) + w * 4 {
+        return Err("the picture is incomplete".into());
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for line in raw.chunks(stride).take(h) {
+        for c in line[..w * 4].chunks_exact(4) {
+            out.extend_from_slice(&if swap { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] });
+        }
+    }
+    Ok(out)
+}
+
+/// The scoreboard part of the screen as BGRA, with its size.
+#[cfg(target_os = "linux")]
+fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
-    let (c, screen) = crate::system::x11_conn().ok_or("The scoreboard reader needs X11 or XWayland")?;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // only the game's own window, so our pop-ups are never in it
+        let (px, w, h) = grab_kwin().map_err(|e| {
+            crate::log::log(format!("lobby ranks: no picture from KWin: {e}"));
+            "Lobby ranks can't read the screen on this desktop (it works on KDE Plasma and X11)".to_string()
+        })?;
+        let (x0, y0, cw, ch) = crop(w, h);
+        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+        for y in y0..y0 + ch {
+            let a = ((y * w + x0) * 4) as usize;
+            out.extend_from_slice(&px[a..a + (cw * 4) as usize]);
+        }
+        return Ok((out, cw, ch));
+    }
+    let (c, screen) = crate::system::x11_conn().ok_or("The scoreboard reader needs X11 or KDE Plasma")?;
     let root = &c.setup().roots[*screen];
     let (x0, y0, cw, ch) = crop(root.width_in_pixels as i32, root.height_in_pixels as i32);
     let img = c
@@ -1006,6 +1070,12 @@ fn read_screen() -> Result<Vec<String>, String> {
     }
     let mut data = img.data;
     mask_own_windows(&mut data, cw, ch, x0, y0);
+    Ok((data, cw, ch))
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_screen() -> Result<Vec<String>, String> {
+    let (data, cw, ch) = scoreboard_picture()?;
     // write a PPM picture (no image library needed) and let tesseract read it
     let mut ppm = format!("P6\n{cw} {ch}\n255\n").into_bytes();
     ppm.reserve((cw * ch * 3) as usize);
@@ -1282,6 +1352,14 @@ mod tests {
         *crate::overlay::OWN_RECTS.lock().unwrap() = [None, None];
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kwin_pictures_become_bgra() {
+        let raw = [1, 2, 3, 0, 9, 9, 9, 9, 4, 5, 6, 0, 9, 9, 9, 9];
+        assert_eq!(bgra(&raw, 1, 2, 8, 5).unwrap(), [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(bgra(&raw, 1, 2, 8, 17).unwrap(), [3, 2, 1, 255, 6, 5, 4, 255]);
+        assert!(bgra(&raw, 1, 3, 8, 5).is_err() && bgra(&raw, 1, 2, 8, 30).is_err());
+    }
     #[test]
     fn halving_averages() {
         let px = vec![0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];

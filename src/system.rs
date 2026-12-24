@@ -126,13 +126,13 @@ mod imp {
                 found.push((pid, is_launcher(&comm)));
                 continue;
             }
-            // Proton sometimes shows the loader in "comm"; the command line still names the exe
-            if comm.contains("wine") || comm.contains("preloader") {
-                let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-                let cmd = String::from_utf8_lossy(&cmd).to_string();
-                if let Some(a) = cmd.split('\0').next().filter(|a| is_game_exe(a)) {
-                    found.push((pid, is_launcher(a.rsplit(['/', '\\']).next().unwrap_or(a))));
-                }
+            // Under Proton "comm" is the main thread's name, which Unreal games change ("GameThread"), or the loader's;
+            // the command line still starts with the exe
+            let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            let first = cmd.split(|b| *b == 0).next().unwrap_or_default();
+            let a = String::from_utf8_lossy(first);
+            if is_game_exe(&a) {
+                found.push((pid, is_launcher(a.rsplit(['/', '\\']).next().unwrap_or(&a))));
             }
         }
         found.sort_by_key(|&(_, l)| l);
@@ -162,6 +162,30 @@ mod imp {
         let Some((c, _)) = x11() else { return false };
         // Tab is key code 23 on every X11 keyboard map
         c.query_keymap().ok().and_then(|r| r.reply().ok()).is_some_and(|k| k.keys[23 / 8] & (1 << (23 % 8)) != 0)
+    }
+
+    /// The game's window under Proton (x, y, width, height in screen pixels), found by the class Steam gives it.
+    pub fn game_window() -> Option<(i32, i32, i32, i32)> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::AtomEnum;
+        let (c, screen) = x11()?;
+        let root = c.setup().roots[*screen].root;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST").ok()?.reply().ok()?.atom;
+        let all = c.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+        let mut best: Option<(i32, i32, i32, i32)> = None;
+        for w in all.value32()? {
+            let Some(class) = c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok()) else { continue };
+            if !String::from_utf8_lossy(&class.value).contains("steam_app_2073850") {
+                continue;
+            }
+            let Some(g) = c.get_geometry(w).ok().and_then(|r| r.reply().ok()) else { continue };
+            let Some(at) = c.translate_coordinates(w, root, 0, 0).ok().and_then(|r| r.reply().ok()) else { continue };
+            let r = (at.dst_x as i32, at.dst_y as i32, g.width as i32, g.height as i32);
+            if best.is_none_or(|b| r.2 * r.3 > b.2 * b.3) {
+                best = Some(r);
+            }
+        }
+        best
     }
 
     pub fn x11_conn() -> Option<&'static (RustConnection, usize)> {
@@ -201,9 +225,12 @@ mod imp {
         let Ok(exe) = std::env::current_exe() else { return };
         let icon = data.join("icons/hicolor/256x256/apps/finals-data.png");
         let entry = data.join("applications/finals-data.desktop");
+        // KDE only lets programs whose entry asks for it read the screen (lobby ranks). FloppaOS brings its own menu
+        // entry, so ours stays out of the menu there and only carries that line.
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=FINALS DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS DATA site\nExec=\"{}\"\nIcon=finals-data\nTerminal=false\nCategories=Game;Utility;\nStartupWMClass=FinalsData\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=FINALS DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS DATA site\nExec=\"{}\"\nIcon=finals-data\nTerminal=false\nCategories=Game;Utility;\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n{}",
+            exe.display(),
+            if exe.to_string_lossy().contains("/floppaos/apps/") { "NoDisplay=true\n" } else { "StartupWMClass=FinalsData\n" }
         );
         if std::fs::read_to_string(&entry).ok().as_deref() != Some(body.as_str()) {
             if let Some(d) = entry.parent() {

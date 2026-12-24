@@ -124,11 +124,9 @@ pub fn create(
         wb = wb.with_skip_taskbar(true).with_rgba_visual(true).with_app_paintable(true);
     }
     let window = wb.build(target).map_err(|e| e.to_string())?;
-    // Linux: "always on top" alone, or a notification window, stays behind a fullscreen game in KWin. Its
-    // on-screen-display layer (volume bar and the like) is above it; other desktops see a notification window.
     // Set before the window is first shown.
     #[cfg(target_os = "linux")]
-    on_screen_display(&window);
+    self_placed(&window);
     // Windows: click-through right away. Linux: only once the window exists on screen (see show_no_focus),
     // GTK has nothing to apply it to before that.
     #[cfg(windows)]
@@ -164,34 +162,39 @@ pub fn create(
     Ok(o)
 }
 
+/// The window places itself and the window manager leaves it alone: no jump through the middle of the screen, no
+/// focus, no taskbar button, and above a fullscreen game (X11 "override redirect", like a tooltip).
 #[cfg(target_os = "linux")]
-fn on_screen_display(window: &tao::window::Window) {
-    use gtk::prelude::{Cast as _, GtkWindowExt as _, WidgetExt as _};
+fn self_placed(window: &tao::window::Window) {
+    use gtk::prelude::{GtkWindowExt as _, WidgetExt as _};
     use tao::platform::unix::WindowExtUnix as _;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
-    use x11rb::wrapper::ConnectionExt as _;
     let w = window.gtk_window();
     w.set_type_hint(gtk::gdk::WindowTypeHint::Notification);
     w.realize();
-    // None on a pure Wayland window: nothing to do then
-    let Some(x) = w.window().and_then(|g| g.downcast::<gdkx11::X11Window>().ok()) else { return };
-    let id = x.xid() as u32;
-    gtk::gdk::Display::default().inspect(|d| d.sync()); // GTK's own type is on the server before ours replaces it
-    let Ok((conn, _)) = x11rb::connect(None) else { return };
-    let atom = |n: &str| conn.intern_atom(false, n.as_bytes()).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
-    let (Some(kind), Some(osd), Some(note)) =
-        (atom("_NET_WM_WINDOW_TYPE"), atom("_KDE_NET_WM_WINDOW_TYPE_ON_SCREEN_DISPLAY"), atom("_NET_WM_WINDOW_TYPE_NOTIFICATION"))
-    else {
-        return;
-    };
-    let _ = conn.change_property32(PropMode::REPLACE, id, kind, AtomEnum::ATOM, &[osd, note]).map(|c| c.check());
+    if let Some(g) = w.window() {
+        g.set_override_redirect(true);
+    }
+}
+
+/// How much larger the desktop wants everything (1.25 at 125%). GTK only knows whole steps through Xwayland and gets
+/// the rest as a text size: the web page grows by it on its own, a window does not, so its content was cut off.
+/// Windows: already in the window's own scale.
+pub fn desktop_scale() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkSettingsExt as _;
+        let dpi = gtk::Settings::default().map_or(0, |s| s.gtk_xft_dpi());
+        if dpi > 0 { (dpi as f64 / 1024.0 / 96.0).clamp(1.0, 3.0) } else { 1.0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    1.0
 }
 
 impl Overlay {
     /// Where the window goes: (x, y, width, height) in screen pixels, plus the monitor's position, size and scale.
     fn frame(&self, s: &Settings) -> Option<([f64; 4], [f64; 4], f64)> {
-        let m = self.window.primary_monitor().or_else(|| self.window.current_monitor())?;
-        let sf = m.scale_factor();
+        let m = self.game_monitor().or_else(|| self.window.primary_monitor()).or_else(|| self.window.current_monitor())?;
+        let sf = m.scale_factor() * desktop_scale();
         let (lw, lh) = logical_size(self.kind, s);
         let (w, h) = ((lw * sf).round(), (lh * sf).round());
         let (mx, my) = (m.position().x as f64, m.position().y as f64);
@@ -226,6 +229,22 @@ impl Overlay {
             }
         };
         Some(([x, y, w, h], [mx, my, mw, mh], sf))
+    }
+
+    /// Linux: the screen THE FINALS is on (with several screens, "main" is not always the one you play on).
+    #[cfg(target_os = "linux")]
+    fn game_monitor(&self) -> Option<tao::monitor::MonitorHandle> {
+        let (x, y, w, h) = crate::system::game_window()?;
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        self.window.available_monitors().find(|m| {
+            let (p, s) = (m.position(), m.size());
+            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn game_monitor(&self) -> Option<tao::monitor::MonitorHandle> {
+        None
     }
 
     /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).
@@ -295,24 +314,6 @@ impl Overlay {
             PANEL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         show_no_focus(&self.window);
-        #[cfg(target_os = "linux")]
-        self.hold_position();
-    }
-
-    /// KWin puts a new on-screen-display window in the middle of the screen itself; once the window is up, it
-    /// takes the chosen corner.
-    #[cfg(target_os = "linux")]
-    fn hold_position(&self) {
-        use gtk::prelude::GtkWindowExt as _;
-        use tao::platform::unix::WindowExtUnix as _;
-        let Some((x, y, _, _)) = OWN_RECTS.lock().unwrap()[slot(self.kind)] else { return };
-        for ms in [40, 250] {
-            let w = self.window.gtk_window().clone();
-            let sf = self.window.scale_factor().max(1.0);
-            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
-                w.move_((x as f64 / sf) as i32, (y as f64 / sf) as i32);
-            });
-        }
     }
 
     pub fn hide(&mut self) {
@@ -371,7 +372,13 @@ fn hide_window(w: &Window) {
 
 #[cfg(not(windows))]
 fn show_no_focus(w: &Window) {
+    use gtk::prelude::WidgetExt as _;
+    use tao::platform::unix::WindowExtUnix as _;
     w.set_visible(true);
-    w.set_always_on_top(true);
-    let _ = w.set_ignore_cursor_events(true);
+    let g = w.gtk_window();
+    // clicks go to whatever is below: no part of the window takes the mouse
+    g.input_shape_combine_region(Some(&gtk::cairo::Region::create()));
+    if let Some(win) = g.window() {
+        win.raise();
+    }
 }

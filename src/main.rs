@@ -241,7 +241,7 @@ impl App {
         }
         let window = match WindowBuilder::new()
             .with_title(format!("FINALS DATA for PC {}", update::VERSION))
-            .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 860.0))
+            .with_inner_size(tao::dpi::LogicalSize::new(1280.0 * overlay::desktop_scale(), 860.0 * overlay::desktop_scale()))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
             .with_theme(Some(tao::window::Theme::Dark))
@@ -294,6 +294,15 @@ impl App {
         if let Ok(webview) = webview {
             self.main = Some(MainWindow { window, webview });
         }
+    }
+
+    /// The "Game settings" tab as the file is now.
+    fn push_game(&self, msg: &str, ok: bool) {
+        let Some(m) = &self.main else { return };
+        let mut st = game_settings::state();
+        st["msg"] = json!(msg);
+        st["ok"] = json!(ok);
+        let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.game && window.__fdApp.game({st})"));
     }
 
     fn close_main(&mut self) {
@@ -574,7 +583,7 @@ impl App {
                 let op = v["op"].as_str().unwrap_or("get");
                 let result: Result<Option<bool>, String> = match op {
                     "save" => v["values"].as_object().ok_or("nothing to save".to_string()).and_then(game_settings::save_values).map(Some),
-                    "lock" => game_settings::set_locked(v["on"].as_bool().unwrap_or(false)).map(|_| None),
+                    "lock" => game_settings::lock(v["on"].as_bool().unwrap_or(false)).map(|_| None),
                     "savemine" => game_settings::save_mine().map(|_| None),
                     "applymine" => game_settings::apply_mine().map(Some),
                     "undo" => game_settings::undo().map(Some),
@@ -589,15 +598,10 @@ impl App {
                     ("save" | "applymine" | "undo", Ok(Some(true))) => "Saved. The game is running, so the file is locked until it closes; the new values apply on its next start.".into(),
                     ("save" | "applymine" | "undo", Ok(_)) => "Saved. The new values apply the next time THE FINALS starts.".into(),
                     ("savemine", Ok(_)) => "Saved as your settings. Put them back any time, for example after a patch resets them.".into(),
-                    ("lock", Ok(_)) => if v["on"].as_bool() == Some(true) { "Locked: the game can't overwrite these values.".into() } else { "Unlocked: the game saves its menu changes again.".into() },
+                    ("lock", Ok(_)) => if v["on"].as_bool() == Some(true) { "Locked: these values stay. If the game changes them anyway, they are put back when it closes.".into() } else { "Unlocked: the game saves its menu changes again.".into() },
                     _ => String::new(),
                 };
-                let mut st = game_settings::state();
-                st["msg"] = json!(msg);
-                st["ok"] = json!(result.is_ok());
-                if let Some(m) = &self.main {
-                    let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.game && window.__fdApp.game({st})"));
-                }
+                self.push_game(&msg, result.is_ok());
             }
             "restore" => {
                 // a backup file or code from the site: every overlay setting in it, checked like any other change
@@ -705,6 +709,14 @@ fn main() {
         return;
     }
     let start_hidden = args.iter().any(|a| a == "--tray");
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--read-test") {
+        // no window: what the scoreboard reader sees in the window in front, 6 seconds from now (cloud check)
+        system::menu_entry();
+        std::thread::sleep(Duration::from_secs(6));
+        println!("{:?}", scan::read_screen());
+        return;
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && std::path::Path::new("/proc/driver/nvidia").exists() {
         // WebKitGTK shows blank windows on some NVIDIA drivers without this
@@ -914,7 +926,8 @@ fn main() {
                     }
                 }
                 let running = st["game"] == true;
-                let closed_now = app.game_running && !running;
+                let was_running = app.game_running;
+                let closed_now = was_running && !running;
                 // "Help the server status page": one quiet test every 10 minutes while THE FINALS runs
                 if running && app.s.share_ping && app.last_share.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(600)) {
                     app.start_ping(true);
@@ -928,8 +941,13 @@ fn main() {
                 if closed_now && app.announce_later {
                     app.announce_update(target);
                 }
-                if closed_now {
-                    game_settings::auto_unlock();
+                let restored = !running && game_settings::guard();
+                if restored {
+                    log::log("game settings: the game had changed the file, your values are back");
+                }
+                // the open settings page: whether the game runs, and the lock, as they are now
+                if restored || running != was_running {
+                    app.push_game(if restored { "The game had changed the file. Your values are back." } else { "" }, true);
                 }
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::Panel(p))) => {

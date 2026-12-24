@@ -153,8 +153,9 @@ The pop-ups show over **Windowed Fullscreen** (borderless). Exclusive fullscreen
   (`libwebkit2gtk-4.1-0`). Make the file runnable (`chmod +x FinalsData-linux-x86_64`) and start it; on its first start it
   adds itself to your app menu. Tray icon: built in (GNOME needs its AppIndicator extension); on KDE Plasma its menu looks
   the same as on Windows, elsewhere the desktop draws it. Lobby ranks on Linux: X11 or
-  XWayland and `tesseract`. On Wayland the app draws its windows through Xwayland, so the pop-ups take the chosen corner; on
-  KDE Plasma they use the on-screen-display layer, above a fullscreen game. On the Steam Deck, overlays show in desktop mode, not in Game Mode.
+  XWayland and `tesseract`. On Wayland the app draws its windows through Xwayland; the pop-ups place
+  themselves (X11 override redirect), above a fullscreen game and at the desktop's scale. Lobby ranks on Wayland: KDE Plasma, with `tesseract`
+  and its English data. On the Steam Deck, overlays show in desktop mode, not in Game Mode.
 
 ## Build
 
