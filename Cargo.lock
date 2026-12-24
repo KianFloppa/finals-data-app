@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "finals-data"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",

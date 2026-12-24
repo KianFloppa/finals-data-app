@@ -33,8 +33,47 @@ pub struct Def {
 /// Names differ between versions of the game, so these are only offered and written when the player's file has them.
 const ONLY_IF_THERE: &[&str] = &["RTXGIQuality", "RTXGIResolutionQuality", "MotionBlurMode", "MotionBlurEnabled", "bUseDynamicResolution", "bUseHDRDisplayOutput"];
 
+/// The menu's "In-Game Performance Overlay": its exact name in the file is not documented, so it is looked up.
+const PERF_OVERLAY: &str = "@PerformanceOverlay";
+
+/// The setting's name in this file (None: the player's game does not have it).
+fn name_in(ini: &Ini, d: &Def) -> Option<String> {
+    if d.key == PERF_OVERLAY {
+        return ini.entries(d.section).into_iter().map(|(k, _)| k).find(|k| {
+            let k = k.to_lowercase();
+            k.contains("overlay") && (k.contains("perf") || k.contains("stat"))
+        });
+    }
+    (!ONLY_IF_THERE.contains(&d.key) || ini.get(d.section, d.key).is_some()).then(|| d.key.to_string())
+}
+
+fn read(ini: &Ini, d: &Def) -> Option<String> {
+    ini.get(d.section, &name_in(ini, d)?)
+}
+
 fn offered(ini: &Ini, d: &Def) -> bool {
-    !ONLY_IF_THERE.contains(&d.key) || ini.get(d.section, d.key).is_some()
+    match (&d.kind, read(ini, d)) {
+        // a number where a word is expected: another version of the game, so hands off
+        (Kind::Choice(_), Some(v)) => !v.is_empty() && v.chars().all(|c| c.is_ascii_alphabetic()),
+        (_, _) => name_in(ini, d).is_some(),
+    }
+}
+
+/// What the game notes for itself (window place, benchmark, file version): not a setting of the player.
+fn housekeeping(key: &str) -> bool {
+    let k = key.to_lowercase();
+    ["last", "window", "desired", "preferred"].iter().any(|p| k.starts_with(p)) || k.ends_with("version") || k.contains("benchmark")
+}
+
+/// The rest of the menu's settings in the file (upscaler, its quality, and whatever a new season adds): not changed one
+/// by one here, but kept by the lock and by "my settings".
+fn others(ini: &Ini) -> Vec<(String, String)> {
+    let mine: Vec<String> = defs().iter().filter(|d| d.section == EM).flat_map(|d| {
+        let mut v: Vec<String> = d.also.iter().map(|a| a.to_lowercase()).collect();
+        v.extend(name_in(ini, d).map(|n| n.to_lowercase()));
+        v
+    }).collect();
+    ini.entries(EM).into_iter().filter(|(k, _)| !housekeeping(k) && !mine.contains(&k.to_lowercase())).collect()
 }
 
 const SG: &str = "ScalabilityGroups";
@@ -64,18 +103,19 @@ pub fn defs() -> Vec<Def> {
         Def { section: EM, key: "RTXGIQuality", label: "NVIDIA RTX Global Illumination", group: "Quality", also: &[],
             kind: Kind::Choice(&[("Static", "Static"), ("DynamicLow", "Dynamic - Low"), ("DynamicMedium", "Dynamic - Medium"), ("DynamicHigh", "Dynamic - High")]) },
         Def { section: EM, key: "RTXGIResolutionQuality", label: "Global Illumination Resolution", group: "Quality", kind: Kind::Level, also: &[] },
-        lvl("sg.GlobalIlluminationQuality", "Global Illumination (hidden, not in the game's menu)"),
-        lvl("sg.ShadingQuality", "Shading (hidden, not in the game's menu)"),
-        lvl("sg.LandscapeQuality", "Landscape (hidden, not in the game's menu)"),
-        Def { section: EM, key: "LensDistortionEnabled", label: "Lens distortion", group: "Quality", kind: Kind::Bool, also: &[] },
-        Def { section: EM, key: "MotionBlurMode", label: "Motion blur", group: "Quality", kind: Kind::Choice(&[("Off", "Off")]), also: &[] },
-        Def { section: EM, key: "MotionBlurEnabled", label: "Motion blur", group: "Quality", kind: Kind::Bool, also: &[] },
-        Def { section: EM, key: "MotionBlurScale", label: "Motion blur strength (%)", group: "Quality", kind: Kind::Number { min: 0.0, max: 100.0, float: true }, also: &[] },
+        Def { section: EM, key: "LensDistortionEnabled", label: "Lens distortion", group: "Graphics", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "MotionBlurMode", label: "Motion blur", group: "Graphics", kind: Kind::Choice(&[("Off", "Off")]), also: &[] },
+        Def { section: EM, key: "MotionBlurEnabled", label: "Motion blur", group: "Graphics", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "MotionBlurScale", label: "Motion blur intensity (%)", group: "Graphics", kind: Kind::Number { min: 0.0, max: 100.0, float: true }, also: &[] },
         Def { section: "/script/engine.inputsettings", key: "bEnableMouseSmoothing", label: "Mouse smoothing", group: "Input", kind: Kind::Bool, also: &[] },
-        Def { section: "/script/engine.inputsettings", key: "bViewAccelerationEnabled", label: "View acceleration (hidden)", group: "Input", kind: Kind::Bool, also: &[] },
-        Def { section: "/script/engine.inputsettings", key: "bRawInputEnabled", label: "Raw mouse input (hidden, community report)", group: "Input", kind: Kind::Bool, also: &[] },
+        Def { section: "/script/engine.inputsettings", key: "bViewAccelerationEnabled", label: "View acceleration", group: "Not in the game's menu", kind: Kind::Bool, also: &[] },
+        Def { section: "/script/engine.inputsettings", key: "bRawInputEnabled", label: "Raw mouse input (community report)", group: "Not in the game's menu", kind: Kind::Bool, also: &[] },
+        Def { section: SG, key: "sg.GlobalIlluminationQuality", label: "Global Illumination (engine)", group: "Not in the game's menu", kind: Kind::Level, also: &[] },
+        Def { section: SG, key: "sg.ShadingQuality", label: "Shading", group: "Not in the game's menu", kind: Kind::Level, also: &[] },
+        Def { section: SG, key: "sg.LandscapeQuality", label: "Landscape", group: "Not in the game's menu", kind: Kind::Level, also: &[] },
         Def { section: EM, key: "bIdleEnergySavingEnabled", label: "Idle Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "bInactiveWindowEnergySavingEnabled", label: "Inactive Window Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: PERF_OVERLAY, label: "In-Game Performance Overlay", group: "Advanced", kind: Kind::Choice(&[("Detailed", "Detailed")]), also: &[] },
     ]
 }
 
@@ -148,6 +188,10 @@ impl Ini {
         let end = self.lines[start + 1..].iter().position(|l| l.trim().starts_with('[')).map_or(self.lines.len(), |e| start + 1 + e);
         Some((start, end))
     }
+    pub fn entries(&self, section: &str) -> Vec<(String, String)> {
+        let Some((s, e)) = self.section_range(section) else { return vec![] };
+        self.lines[s + 1..e].iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()
+    }
     pub fn get(&self, section: &str, key: &str) -> Option<String> {
         let (s, e) = self.section_range(section)?;
         self.lines[s + 1..e].iter().find_map(|l| {
@@ -202,26 +246,43 @@ pub fn value(d: &Def, raw: &str) -> Option<f64> {
     }
 }
 
-/// (label, old value, new value) for every known setting that differs
-pub fn diff(cur: &Ini, want: &Ini) -> Vec<(&'static str, String, String)> {
-    defs()
+/// (label, old value, new value) for every setting of the player that differs. What this game does not have is left out.
+pub fn diff(cur: &Ini, want: &Ini) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = defs()
         .into_iter()
         .filter_map(|d| {
-            let w = want.get(d.section, d.key)?;
-            let c = cur.get(d.section, d.key).unwrap_or_default();
-            (c != w).then_some((d.label, c, w))
+            let w = read(want, &d)?;
+            name_in(cur, &d)?;
+            let c = read(cur, &d).unwrap_or_default();
+            (c != w).then(|| (d.label.to_string(), c, w))
         })
-        .collect()
+        .collect();
+    let now = others(cur);
+    for (k, w) in others(want) {
+        if let Some((_, c)) = now.iter().find(|(n, _)| *n == k)
+            && *c != w
+        {
+            out.push((k, c.clone(), w));
+        }
+    }
+    out
 }
 
-/// copies only the known settings from `from` into `into` (keeps the game's own version and cache lines)
-pub fn merge(into: &mut Ini, from: &Ini) {
+/// copies only the player's settings from `from` into `into` (keeps the game's own version and cache lines). `all`: also
+/// into a file that does not have them yet (our own copies).
+fn merge(into: &mut Ini, from: &Ini, all: bool) {
     for d in defs() {
-        if let Some(v) = from.get(d.section, d.key) {
-            into.set(d.section, d.key, &v);
-            for a in d.also {
-                into.set(d.section, a, &v);
-            }
+        let Some(v) = read(from, &d) else { continue };
+        let Some(name) = name_in(into, &d).or_else(|| if all { name_in(from, &d) } else { None }) else { continue };
+        into.set(d.section, &name, &v);
+        for a in d.also {
+            into.set(d.section, a, &v);
+        }
+    }
+    let there = others(into);
+    for (k, v) in others(from) {
+        if all || there.iter().any(|(n, _)| *n == k) {
+            into.set(EM, &k, &v);
         }
     }
 }
@@ -258,7 +319,7 @@ fn keep_path() -> PathBuf {
 
 fn known(ini: &Ini) -> Ini {
     let mut k = Ini::default();
-    merge(&mut k, ini);
+    merge(&mut k, ini, true);
     k
 }
 
@@ -287,7 +348,7 @@ pub fn guard() -> bool {
     let Some(mut cur) = Ini::load(&path()) else { return false };
     let changed = !diff(&cur, &keep).is_empty();
     if changed {
-        merge(&mut cur, &keep);
+        merge(&mut cur, &keep, false);
         if set_locked(false).is_err() || std::fs::write(path(), cur.text()).is_err() {
             return false;
         }
@@ -381,7 +442,7 @@ pub fn state() -> Value {
     let meta = std::fs::metadata(&p).ok();
     let mine = Ini::load(&mine_path());
     let values = |i: &Ini| -> serde_json::Map<String, Value> {
-        defs().iter().filter_map(|d| i.get(d.section, d.key).and_then(|r| value(d, &r)).map(|v| (d.key.to_string(), json!(v)))).collect()
+        defs().iter().filter_map(|d| read(i, d).and_then(|r| value(d, &r)).map(|v| (d.key.to_string(), json!(v)))).collect()
     };
     let defs: Vec<Value> = defs()
         .iter()
@@ -399,7 +460,7 @@ pub fn state() -> Value {
         })
         .collect();
     let differ: Vec<Value> = match (&ini, &mine) {
-        (Some(cur), Some(m)) => defs_diff(cur, m),
+        (Some(cur), Some(m)) => diff(cur, m).into_iter().map(|(l, c, w)| json!({"label": l, "now": c, "mine": w})).collect(),
         _ => vec![],
     };
     json!({
@@ -413,18 +474,8 @@ pub fn state() -> Value {
         "mine": mine.is_some(),
         "differ": differ,
         "backups": backups().len(),
+        "others": ini.as_ref().map(others).unwrap_or_default(),
     })
-}
-
-fn defs_diff(cur: &Ini, want: &Ini) -> Vec<Value> {
-    defs()
-        .into_iter()
-        .filter_map(|d| {
-            let w = want.get(d.section, d.key)?;
-            let c = cur.get(d.section, d.key).unwrap_or_default();
-            (c != w).then(|| json!({"label": d.label, "now": c, "mine": w}))
-        })
-        .collect()
 }
 
 /// Saves the values from the settings page (only known keys, each checked against its range).
@@ -444,7 +495,8 @@ pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String
         };
         let v = v.clamp(lo, hi);
         let s = format(&d, v);
-        ini.set(d.section, d.key, &s);
+        let Some(name) = name_in(&ini, &d) else { continue };
+        ini.set(d.section, &name, &s);
         for a in d.also {
             ini.set(d.section, a, &s);
         }
@@ -454,27 +506,14 @@ pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String
 
 pub fn save_mine() -> Result<(), String> {
     let ini = Ini::load(&path()).ok_or("The settings file was not found.")?;
-    let mut keep = Ini::default();
-    for d in defs() {
-        if let Some(v) = ini.get(d.section, d.key) {
-            keep.set(d.section, d.key, &v);
-        }
-    }
     std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
-    std::fs::write(mine_path(), keep.text()).map_err(|e| e.to_string())
+    std::fs::write(mine_path(), known(&ini).text()).map_err(|e| e.to_string())
 }
 
 pub fn apply_mine() -> Result<bool, String> {
     let mine = Ini::load(&mine_path()).ok_or("No saved settings yet.")?;
     let mut ini = Ini::load(&path()).ok_or("The settings file was not found.")?;
-    for d in defs() {
-        if let Some(v) = mine.get(d.section, d.key) {
-            ini.set(d.section, d.key, &v);
-            for a in d.also {
-                ini.set(d.section, a, &v);
-            }
-        }
-    }
+    merge(&mut ini, &mine, false);
     save(&ini)
 }
 
@@ -560,6 +599,27 @@ mod tests {
         save_values(&gi).unwrap();
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("RTXGIQuality=Static\r\nRTXGIResolutionQuality=0\r\n") && !t.contains("MotionBlurMode"));
+        // the performance overlay under whatever name this game gives it, the upscaler kept as it is, all of it put back
+        std::fs::write(&file, start.replace("Version=7", "PerfOverlayMode=Off\r\nResolutionScalingMethod=FSR9\r\nLastX=1\r\nVersion=7")).unwrap();
+        save_mine().unwrap();
+        save_values(&serde_json::from_value(json!({"@PerformanceOverlay": 0})).unwrap()).unwrap();
+        let t = std::fs::read_to_string(&file).unwrap();
+        assert!(t.contains("PerfOverlayMode=Detailed") && !t.contains('@'));
+        assert_eq!(state()["values"]["@PerformanceOverlay"], json!(0.0));
+        assert_eq!(state()["others"], json!([["ResolutionScalingMethod", "FSR9"]]));
+        lock(true).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, t.replace("FSR9", "TAAU").replace("Detailed", "Off").replace("LastX=1", "LastX=2")).unwrap();
+        assert!(guard());
+        let t = std::fs::read_to_string(&file).unwrap();
+        assert!(t.contains("FSR9") && t.contains("Detailed") && t.contains("LastX=2"));
+        lock(false).unwrap();
+        apply_mine().unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("PerfOverlayMode=Off"));
+        // a number there: not touched
+        std::fs::write(&file, start.replace("Version=7", "PerfOverlayMode=1")).unwrap();
+        save_values(&serde_json::from_value(json!({"@PerformanceOverlay": 0})).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("PerfOverlayMode=1"));
         std::fs::remove_dir_all(&home).unwrap();
     }
     #[test]

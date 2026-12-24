@@ -240,7 +240,7 @@ impl App {
             return;
         }
         let window = match WindowBuilder::new()
-            .with_title(format!("FINALS DATA for PC {}", update::VERSION))
+            .with_title(format!("FINALS DATA {} {}", if cfg!(target_os = "linux") { "Linux Edition" } else { "for PC" }, update::VERSION))
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0 * overlay::desktop_scale(), 860.0 * overlay::desktop_scale()))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
