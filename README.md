@@ -21,7 +21,7 @@ Written in Rust.
 - **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
   "This is me" on a player page also sets the name the overlay watches.
 - **Game settings tab:** THE FINALS' own menu settings (window mode, resolution, frame rate limit, VSync, Anti-Lag 2,
-  every quality setting, mouse smoothing and more) in its settings file, GameUserSettings.ini. A backup before every save,
+  every quality setting, RTX Global Illumination, mouse smoothing and more) and a Comp preset, in its settings file, GameUserSettings.ini. A backup before every save,
   Undo, a lock so the game can't overwrite your values, and your own saved set to put back after a patch resets it. The
   game reads the file only when it starts; nothing touches the running game, and Engine.ini is never changed. Same editor
   as Floppa Boost (its `src/finals_settings.rs` is the original). Linux: found inside the Steam Proton prefix (app 2073850).

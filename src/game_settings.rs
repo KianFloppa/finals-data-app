@@ -16,6 +16,8 @@ pub enum Kind {
     Number { min: f64, max: f64, float: bool },
     /// 0 Fullscreen, 1 Borderless Fullscreen, 2 Windowed
     Window,
+    /// a word in the file: (word, name in the menu). Only words that are known to be right.
+    Choice(&'static [(&'static str, &'static str)]),
 }
 
 pub struct Def {
@@ -28,6 +30,13 @@ pub struct Def {
     pub also: &'static [&'static str],
 }
 
+/// Names differ between versions of the game, so these are only offered and written when the player's file has them.
+const ONLY_IF_THERE: &[&str] = &["RTXGIQuality", "RTXGIResolutionQuality", "MotionBlurMode", "MotionBlurEnabled", "bUseDynamicResolution", "bUseHDRDisplayOutput"];
+
+fn offered(ini: &Ini, d: &Def) -> bool {
+    !ONLY_IF_THERE.contains(&d.key) || ini.get(d.section, d.key).is_some()
+}
+
 const SG: &str = "ScalabilityGroups";
 const EM: &str = "/Script/EmbarkUserSettings.EmbarkGameUserSettings";
 
@@ -38,9 +47,11 @@ pub fn defs() -> Vec<Def> {
         Def { section: EM, key: "ResolutionSizeX", label: "Display width", group: "Display", kind: Kind::Number { min: 640.0, max: 7680.0, float: false }, also: &["LastUserConfirmedResolutionSizeX"] },
         Def { section: EM, key: "ResolutionSizeY", label: "Display height", group: "Display", kind: Kind::Number { min: 360.0, max: 4320.0, float: false }, also: &["LastUserConfirmedResolutionSizeY"] },
         Def { section: EM, key: "bUseVSync", label: "VSync", group: "Display", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "bUseHDRDisplayOutput", label: "HDR", group: "Display", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "bAntiLag2Enabled", label: "AMD Anti-Lag 2", group: "Display", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "FrameRateLimit", label: "Frame Rate Limit (0 = no limit)", group: "Display", kind: Kind::Number { min: 0.0, max: 1000.0, float: true }, also: &[] },
         Def { section: SG, key: "sg.ResolutionQuality", label: "Upscaled Resolution (%)", group: "Resolution scaling", kind: Kind::Number { min: 25.0, max: 100.0, float: false }, also: &[] },
+        Def { section: EM, key: "bUseDynamicResolution", label: "Dynamic resolution", group: "Resolution scaling", kind: Kind::Bool, also: &[] },
         lvl("sg.ViewDistanceQuality", "View Distance"),
         lvl("sg.AntiAliasingQuality", "Anti-Aliasing"),
         lvl("sg.ShadowQuality", "Shadows"),
@@ -49,10 +60,16 @@ pub fn defs() -> Vec<Def> {
         lvl("sg.EffectsQuality", "Effects"),
         lvl("sg.ReflectionQuality", "Reflections"),
         lvl("sg.FoliageQuality", "Foliage"),
-        lvl("sg.GlobalIlluminationQuality", "Global Illumination"),
+        // the menu's two lighting settings (sg.GlobalIlluminationQuality below is something else)
+        Def { section: EM, key: "RTXGIQuality", label: "NVIDIA RTX Global Illumination", group: "Quality", also: &[],
+            kind: Kind::Choice(&[("Static", "Static"), ("DynamicLow", "Dynamic - Low"), ("DynamicMedium", "Dynamic - Medium"), ("DynamicHigh", "Dynamic - High")]) },
+        Def { section: EM, key: "RTXGIResolutionQuality", label: "Global Illumination Resolution", group: "Quality", kind: Kind::Level, also: &[] },
+        lvl("sg.GlobalIlluminationQuality", "Global Illumination (hidden, not in the game's menu)"),
         lvl("sg.ShadingQuality", "Shading (hidden, not in the game's menu)"),
         lvl("sg.LandscapeQuality", "Landscape (hidden, not in the game's menu)"),
         Def { section: EM, key: "LensDistortionEnabled", label: "Lens distortion", group: "Quality", kind: Kind::Bool, also: &[] },
+        Def { section: EM, key: "MotionBlurMode", label: "Motion blur", group: "Quality", kind: Kind::Choice(&[("Off", "Off")]), also: &[] },
+        Def { section: EM, key: "MotionBlurEnabled", label: "Motion blur", group: "Quality", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "MotionBlurScale", label: "Motion blur strength (%)", group: "Quality", kind: Kind::Number { min: 0.0, max: 100.0, float: true }, also: &[] },
         Def { section: "/script/engine.inputsettings", key: "bEnableMouseSmoothing", label: "Mouse smoothing", group: "Input", kind: Kind::Bool, also: &[] },
         Def { section: "/script/engine.inputsettings", key: "bViewAccelerationEnabled", label: "View acceleration (hidden)", group: "Input", kind: Kind::Bool, also: &[] },
@@ -172,6 +189,7 @@ pub fn format(d: &Def, v: f64) -> String {
     match d.kind {
         Kind::Number { float: true, .. } => format!("{v:.6}"),
         Kind::Bool => if v != 0.0 { "True".into() } else { "False".into() },
+        Kind::Choice(all) => all[(v.max(0.0) as usize).min(all.len() - 1)].0.into(),
         _ => format!("{}", v.round() as i64),
     }
 }
@@ -179,6 +197,7 @@ pub fn format(d: &Def, v: f64) -> String {
 pub fn value(d: &Def, raw: &str) -> Option<f64> {
     match d.kind {
         Kind::Bool => Some(if raw.eq_ignore_ascii_case("true") { 1.0 } else { 0.0 }),
+        Kind::Choice(all) => all.iter().position(|(w, _)| w.eq_ignore_ascii_case(raw)).map(|i| i as f64),
         _ => raw.parse().ok(),
     }
 }
@@ -366,14 +385,17 @@ pub fn state() -> Value {
     };
     let defs: Vec<Value> = defs()
         .iter()
+        .filter(|d| ini.as_ref().is_some_and(|i| offered(i, d)))
         .map(|d| {
             let (kind, min, max) = match d.kind {
                 Kind::Level => ("level", 0.0, 3.0),
                 Kind::Bool => ("bool", 0.0, 1.0),
                 Kind::Number { min, max, .. } => ("number", min, max),
                 Kind::Window => ("window", 0.0, 2.0),
+                Kind::Choice(all) => ("choice", 0.0, all.len() as f64 - 1.0),
             };
-            json!({"key": d.key, "label": d.label, "group": d.group, "kind": kind, "min": min, "max": max})
+            let options: Vec<&str> = if let Kind::Choice(all) = d.kind { all.iter().map(|(_, n)| *n).collect() } else { vec![] };
+            json!({"options": options, "key": d.key, "label": d.label, "group": d.group, "kind": kind, "min": min, "max": max})
         })
         .collect();
     let differ: Vec<Value> = match (&ini, &mine) {
@@ -410,11 +432,15 @@ pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String
     let mut ini = Ini::load(&path()).ok_or("The settings file was not found. Start THE FINALS once, then try again.")?;
     for d in defs() {
         let Some(v) = vals.get(d.key).and_then(|v| v.as_f64()) else { continue };
+        if !offered(&ini, &d) {
+            continue;
+        }
         let (lo, hi) = match d.kind {
             Kind::Level => (0.0, 3.0),
             Kind::Bool => (0.0, 1.0),
             Kind::Number { min, max, .. } => (min, max),
             Kind::Window => (0.0, 2.0),
+            Kind::Choice(all) => (0.0, all.len() as f64 - 1.0),
         };
         let v = v.clamp(lo, hi);
         let s = format(&d, v);
@@ -525,6 +551,15 @@ mod tests {
         lock(false).unwrap();
         assert!(!is_locked() && !guard());
         assert_eq!(get("sg.ShadowQuality").as_deref(), Some("1"));
+        // words and version-dependent names: written only where the file has them
+        let gi: serde_json::Map<String, Value> = serde_json::from_value(json!({"RTXGIQuality": 0, "RTXGIResolutionQuality": 0, "MotionBlurMode": 0})).unwrap();
+        save_values(&gi).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("RTXGI"));
+        std::fs::write(&file, start.replace("Version=7", "RTXGIQuality=DynamicHigh\r\nRTXGIResolutionQuality=3\r\nVersion=7")).unwrap();
+        assert_eq!(state()["values"]["RTXGIQuality"], json!(3.0));
+        save_values(&gi).unwrap();
+        let t = std::fs::read_to_string(&file).unwrap();
+        assert!(t.contains("RTXGIQuality=Static\r\nRTXGIResolutionQuality=0\r\n") && !t.contains("MotionBlurMode"));
         std::fs::remove_dir_all(&home).unwrap();
     }
     #[test]
