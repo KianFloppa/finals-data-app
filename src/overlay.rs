@@ -190,6 +190,40 @@ pub fn desktop_scale() -> f64 {
     1.0
 }
 
+/// Plays a pop-up sound with the system's own player. False: there is none (or Windows), the page plays it.
+#[cfg(target_os = "linux")]
+fn play_direct(name: &str, volume: u32) -> bool {
+    let bytes = match name {
+        "none" | "" => return true,
+        "custom_up" | "custom_down" => {
+            let Some(data) = crate::settings::custom_sound(&name["custom_".len()..]) else { return true };
+            base64::engine::general_purpose::STANDARD.decode(data.rsplit(',').next().unwrap_or("")).unwrap_or_default()
+        }
+        _ => match sound_bytes(name) {
+            Some(b) => b.to_vec(),
+            None => return true,
+        },
+    };
+    let file = crate::settings::config_dir().join("sound-now");
+    if std::fs::write(&file, bytes).is_err() {
+        return false;
+    }
+    let v = volume.min(100) as f64 / 100.0;
+    for (player, arg) in [("pw-play", format!("--volume={v:.2}")), ("paplay", format!("--volume={}", (v * 65536.0) as u32))] {
+        let quiet = std::process::Stdio::null;
+        if let Ok(mut c) = std::process::Command::new(player).arg(arg).arg(&file).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn() {
+            std::thread::spawn(move || c.wait());
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn play_direct(_name: &str, _volume: u32) -> bool {
+    false
+}
+
 impl Overlay {
     /// Where the window goes: (x, y, width, height) in screen pixels, plus the monitor's position, size and scale.
     fn frame(&self, s: &Settings) -> Option<([f64; 4], [f64; 4], f64)> {
@@ -258,7 +292,17 @@ impl Overlay {
     pub fn toast(&mut self, t: &Value, s: &Settings) {
         let o = json!({"corner": s.corner, "scale": s.scale, "seconds": s.seconds, "volume": s.volume,
                        "sound": s.sound, "up": s.sound_up, "down": s.sound_down});
-        let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {o})"));
+        // Linux: the sound goes straight to the system. The web page needs extra GStreamer parts for it, and without
+        // them it stops completely, so the pop-up never showed.
+        let mut page = o.clone();
+        if s.sound && !t["sound"].as_str().unwrap_or("").is_empty() {
+            let down = t["sound"] == "down";
+            let name = if down { &s.sound_down } else { &s.sound_up };
+            if play_direct(if name == "custom" { if down { "custom_down" } else { "custom_up" } } else { name }, s.volume) {
+                page["sound"] = json!(false);
+            }
+        }
+        let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {page})"));
         crate::stream::mirror("toast", &json!({"t": t, "o": o, "screen": self.screen(s)}));
         self.show(s);
     }
@@ -302,6 +346,9 @@ impl Overlay {
     }
 
     pub fn play(&self, sound: &str, volume: u32) {
+        if play_direct(sound, volume) {
+            return;
+        }
         let _ = self.webview.evaluate_script(&format!("window.fd && fd.sound({}, {volume})", json!(sound)));
     }
 
