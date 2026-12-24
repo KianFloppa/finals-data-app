@@ -602,6 +602,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let mut pid: Option<u32> = None;
     let mut pid_checked: Option<Instant> = None;
     let mut own: Option<(Instant, Arc<Board>)> = None;
+    let mut fetch_after: Option<Instant> = None;
     let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
     // this key press: crossed the threshold, the panel is showing, readings tried, the next try; the last result
     let (mut pressed, mut shown, mut tries, mut next_try) = (false, false, 0u32, Instant::now());
@@ -626,6 +627,13 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
             std::thread::sleep(Duration::from_secs(1));
             continue;
         };
+        // the ranked board, loaded while nobody waits for it: the first press of a session took seconds longer
+        if !pressed && cache.lock().unwrap().is_none() && own.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(1500)) && fetch_after.is_none_or(|t| Instant::now() >= t) {
+            fetch_after = Some(Instant::now() + Duration::from_secs(60)); // not again and again without internet
+            if let Ok(b) = crate::net::get_text(embark::BASE.trim_end_matches('/')).and_then(|h| embark::parse(&h)) {
+                own = Some((Instant::now(), Arc::new(b)));
+            }
+        }
         let step = Duration::from_millis(50);
         let vk = key.key();
         if crate::system::key_down(vk) && crate::system::game_in_front(p) {
@@ -1073,22 +1081,33 @@ fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
     Ok((data, cw, ch))
 }
 
+/// Strips of the picture that are read at the same time: (first line, end, first own line, end of the own lines). They
+/// overlap, so a row of text on a border is whole in one of them; a word counts in the strip its middle belongs to.
 #[cfg(target_os = "linux")]
-pub fn read_screen() -> Result<Vec<String>, String> {
-    let (data, cw, ch) = scoreboard_picture()?;
+fn strips(h: usize, n: usize) -> Vec<(usize, usize, usize, usize)> {
+    let over = h / 14;
+    (0..n).map(|i| (i * h / n, (i + 1) * h / n)).map(|(a, b)| (a.saturating_sub(over), (b + over).min(h), a, b)).collect()
+}
+
+#[cfg(target_os = "linux")]
+type Word = (f32, f32, f32, f32, String);
+
+/// One strip of the BGRA picture through tesseract; the words with their place in the whole picture.
+#[cfg(target_os = "linux")]
+fn read_strip(data: &[u8], w: usize, (from, to, own_from, own_to): (usize, usize, usize, usize)) -> Result<Vec<Word>, String> {
     // write a PPM picture (no image library needed) and let tesseract read it
-    let mut ppm = format!("P6\n{cw} {ch}\n255\n").into_bytes();
-    ppm.reserve((cw * ch * 3) as usize);
-    for p in data.chunks_exact(4).take((cw * ch) as usize) {
+    let mut ppm = format!("P6\n{w} {}\n255\n", to - from).into_bytes();
+    ppm.reserve((to - from) * w * 3);
+    for p in data[from * w * 4..to * w * 4].chunks_exact(4) {
         ppm.extend_from_slice(&[p[2], p[1], p[0]]);
     }
-    let path = std::env::temp_dir().join(format!("finals-data-scan-{}.ppm", std::process::id()));
+    let path = std::env::temp_dir().join(format!("finals-data-scan-{}-{from}.ppm", std::process::id()));
     std::fs::write(&path, ppm).map_err(|e| e.to_string())?;
-    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "tsv"]).output();
+    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "tsv"]).env("OMP_THREAD_LIMIT", "1").output();
     let _ = std::fs::remove_file(&path);
     let o = res.map_err(|_| "Install tesseract (tesseract-ocr) for the scoreboard reader on Linux".to_string())?;
     // tsv: level page block par line word left top width height conf text
-    let words: Vec<(f32, f32, f32, f32, String)> = String::from_utf8_lossy(&o.stdout)
+    Ok(String::from_utf8_lossy(&o.stdout)
         .lines()
         .skip(1)
         .filter_map(|l| {
@@ -1097,9 +1116,31 @@ pub fn read_screen() -> Result<Vec<String>, String> {
                 return None;
             }
             let n = |i: usize| f[i].parse::<f32>().ok();
-            Some((n(6)?, n(7)?, n(8)?, n(9)?, f[11].to_string()))
+            let (y, h) = (n(7)? + from as f32, n(9)?);
+            let mid = y + h / 2.0;
+            (mid >= own_from as f32 && mid < own_to as f32).then_some((n(6)?, y, n(8)?, h, f[11].to_string()))
         })
-        .collect();
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_screen() -> Result<Vec<String>, String> {
+    let (data, cw, ch) = scoreboard_picture()?;
+    read_picture(&data, cw as usize, ch as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn read_picture(data: &[u8], w: usize, h: usize) -> Result<Vec<String>, String> {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let n = if cores >= 4 { 3 } else { cores.min(2) };
+    let parts: Vec<_> = std::thread::scope(|s| {
+        let jobs: Vec<_> = strips(h, n).into_iter().map(|p| s.spawn(move || read_strip(data, w, p))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("the scoreboard reader stopped".into()))).collect()
+    });
+    let mut words = Vec::new();
+    for p in parts {
+        words.extend(p?);
+    }
     Ok(rows_from_words(&words))
 }
 
@@ -1360,6 +1401,35 @@ mod tests {
         assert_eq!(bgra(&raw, 1, 2, 8, 17).unwrap(), [3, 2, 1, 255, 6, 5, 4, 255]);
         assert!(bgra(&raw, 1, 3, 8, 5).is_err() && bgra(&raw, 1, 2, 8, 30).is_err());
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strips_cover_every_line_once() {
+        for n in 1..=3 {
+            let p = strips(1296, n);
+            assert_eq!((p[0].2, p[n - 1].3), (0, 1296));
+            assert!(p.windows(2).all(|q| q[0].3 == q[1].2 && q[0].1 > q[1].2 && q[1].0 < q[0].3));
+        }
+    }
+
+    /// FD_PICTURE=file.ppm (P6): reads it whole and in strips, prints both times
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strips_read_the_same_names() {
+        let Some(f) = std::env::var_os("FD_PICTURE") else { return };
+        let raw = std::fs::read(f).unwrap();
+        let head: Vec<&[u8]> = raw.splitn(4, |b| *b == b'\n').collect();
+        let size: Vec<usize> = String::from_utf8_lossy(head[1]).split(' ').map(|x| x.parse().unwrap()).collect();
+        let px: Vec<u8> = head[3].chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
+        let names = |l: &[String]| { let mut v: Vec<String> = embark_ids(l).into_iter().map(|x| format!("{x:?}")).collect(); v.sort(); v };
+        let t = Instant::now();
+        let whole = rows_from_words(&read_strip(&px, size[0], (0, size[1], 0, size[1])).unwrap());
+        let one = t.elapsed();
+        let t = Instant::now();
+        let parts = read_picture(&px, size[0], size[1]).unwrap();
+        println!("whole {one:?}, strips {:?}, {} names", t.elapsed(), names(&parts).len());
+        assert_eq!(names(&whole), names(&parts));
+    }
+
     #[test]
     fn halving_averages() {
         let px = vec![0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
