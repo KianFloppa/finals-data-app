@@ -732,7 +732,13 @@ fn main() {
         gtk::gdk::set_allowed_backends("x11");
     }
 
+    // the window's name for the taskbar: KDE and the others find the menu entry by it (StartupWMClass=FinalsData). Without it
+    // GTK takes the file's name, no entry fits, and a pinned icon turns into a broken one when the app closes
+    #[cfg(target_os = "linux")]
+    gtk::glib::set_prgname(Some("FinalsData"));
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "linux")]
+    gtk::gdk::set_program_class("FinalsData");
     let proxy = event_loop.create_proxy();
     let just_updated = args.iter().any(|a| a == "--updated");
     if !single_instance(proxy.clone(), just_updated) {
