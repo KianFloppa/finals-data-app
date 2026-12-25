@@ -608,6 +608,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let (mut pressed, mut shown, mut tries, mut next_try) = (false, false, 0u32, Instant::now());
     // the last panel of this match: when it was read (both clocks) and what it showed
     let mut last_panel: Option<(Instant, std::time::SystemTime, Value)> = None;
+    // the last readings of this match: a name read once stays, even if the next reading misses it
+    let mut earlier: Vec<(Instant, std::time::SystemTime, Vec<String>)> = vec![];
     loop {
         let (on, me, lobby_board, lobby_best) = {
             let s = settings.lock().unwrap();
@@ -699,7 +701,9 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     let mut lines = lines;
                     let st = store.lock().unwrap().clone();
                     let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
-                    let look = |lines: &[String]| reading(lines, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
+                    earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
+                    let before: Vec<String> = earlier.iter().flat_map(|e| e.2.iter().cloned()).collect();
+                    let look = |lines: &[String]| reading(lines, &before, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
                     let mut found = look(&lines);
                     let mut log_line = format!("{} rows, {}", lines.len(), found.log);
                     // names the first reading skipped (stats without a name): look at the name column again, bigger
@@ -724,6 +728,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                             Err(e) => log_line += &format!("; second look failed: {e}"),
                         }
                     }
+                    let fresh = lines.clone();
                     // the last reading's text, only on this computer, replaced every time: shows exactly what was read
                     let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
                     crate::log::log(format!("lobby ranks: {log_line}, {} ms", started.elapsed().as_millis()));
@@ -735,6 +740,10 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                                 shown = true;
                             }
                             last_panel = Some((Instant::now(), std::time::SystemTime::now(), panel));
+                            earlier.push((Instant::now(), std::time::SystemTime::now(), fresh));
+                            if earlier.len() > 3 {
+                                earlier.remove(0);
+                            }
                         }
                         // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held.
                         // Two readings without a scoreboard while the last panel shows: not in a match, so it goes.
@@ -772,13 +781,16 @@ struct Reading {
 }
 
 /// Matches the text read from the screen with Ranked and every mode board, and builds the panel.
-fn reading(lines: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+fn reading(lines: &[String], earlier: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+    // whether this is a scoreboard, and how many are on it, says this reading alone; who they are, the earlier ones too
     let scan = match_lines(lines, &b.rows, me);
+    let all: Vec<String> = if scan.is_scoreboard() { lines.iter().chain(earlier).cloned().collect() } else { lines.to_vec() };
+    let scan = Scan { players: match_lines(&all, &b.rows, me).players, ..scan };
     let mut hits = vec![BoardHits { label: "Ranked".into(), ranked: true, unit: b.unit.clone(), players: scan.players.clone() }];
     if scan.is_scoreboard() {
         for m in mode_boards(b) {
             if let Some((_, mb)) = st.get(&m.slug) {
-                let found = match_lines(lines, &mb.rows, me).players;
+                let found = match_lines(&all, &mb.rows, me).players;
                 hits.push(BoardHits { label: m.label(), ranked: false, unit: mb.unit.clone(), players: found });
             }
         }
@@ -1103,7 +1115,7 @@ fn read_strip(data: &[u8], w: usize, (from, to, own_from, own_to): (usize, usize
     }
     let path = std::env::temp_dir().join(format!("finals-data-scan-{}-{from}.ppm", std::process::id()));
     std::fs::write(&path, ppm).map_err(|e| e.to_string())?;
-    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "tsv"]).env("OMP_THREAD_LIMIT", "1").output();
+    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "--oem", "1", "tsv"]).env("OMP_THREAD_LIMIT", "1").output();
     let _ = std::fs::remove_file(&path);
     let o = res.map_err(|_| "Install tesseract (tesseract-ocr) for the scoreboard reader on Linux".to_string())?;
     // tsv: level page block par line word left top width height conf text
@@ -1126,13 +1138,29 @@ fn read_strip(data: &[u8], w: usize, (from, to, own_from, own_to): (usize, usize
 #[cfg(target_os = "linux")]
 pub fn read_screen() -> Result<Vec<String>, String> {
     let (data, cw, ch) = scoreboard_picture()?;
-    read_picture(&data, cw as usize, ch as usize)
+    let (w, h) = (cw as usize, ch as usize);
+    // the names are in the left half. Only that: half the time, and more names are read right (measured 2026-12-25 on 96
+    // names: 88 instead of 81). The rest only when the left half has no scoreboard in it
+    let half = w / 2;
+    let lines = read_picture(&columns(&data, w, 0, half), half, h)?;
+    if embark_ids(&lines).len() >= 4 {
+        return Ok(lines);
+    }
+    let mut all = lines;
+    all.extend(read_picture(&columns(&data, w, half, w), w - half, h)?);
+    Ok(all)
+}
+
+/// The columns `from` to `to` of a BGRA picture that is `w` wide, inverted: tesseract reads dark text better.
+#[cfg(target_os = "linux")]
+fn columns(px: &[u8], w: usize, from: usize, to: usize) -> Vec<u8> {
+    px.chunks_exact(w * 4).flat_map(|line| line[from * 4..to * 4].iter().map(|b| 255 - b)).collect()
 }
 
 #[cfg(target_os = "linux")]
 fn read_picture(data: &[u8], w: usize, h: usize) -> Result<Vec<String>, String> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let n = if cores >= 4 { 3 } else { cores.min(2) };
+    let n = if cores >= 8 { 4 } else if cores >= 4 { 3 } else { cores.min(2) };
     let parts: Vec<_> = std::thread::scope(|s| {
         let jobs: Vec<_> = strips(h, n).into_iter().map(|p| s.spawn(move || read_strip(data, w, p))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("the scoreboard reader stopped".into()))).collect()
@@ -1434,5 +1462,40 @@ mod tests {
     fn halving_averages() {
         let px = vec![0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
         assert_eq!(half(&px, 2, 2), vec![127, 127, 127, 255]);
+    }
+}
+
+/// Measures the reader on pictures of whole screens: BENCH=folder cargo test --release bench_reader -- --ignored --nocapture
+/// (b0.ppm, b1.ppm ... and truth.json with the Embark IDs in each)
+#[cfg(all(test, target_os = "linux"))]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn bench_reader() {
+        let dir = std::path::PathBuf::from(std::env::var("BENCH").unwrap());
+        let truth: Vec<Vec<String>> = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
+        for new in [false, true] {
+            let (mut hit, mut all, t) = (0, 0, Instant::now());
+            for (k, ids) in truth.iter().enumerate() {
+                let raw = std::fs::read(dir.join(format!("b{k}.ppm"))).unwrap();
+                let (w, h) = (2560usize, 1440usize);
+                let px = &raw[raw.len() - w * h * 3..];
+                let (x0, y0, cw, ch) = crop(w as i32, h as i32);
+                let mut c = vec![];
+                for y in y0..y0 + ch {
+                    for x in x0..x0 + cw {
+                        let i = (y as usize * w + x as usize) * 3;
+                        c.extend_from_slice(&[px[i + 2], px[i + 1], px[i], 255]);
+                    }
+                }
+                let (cw, ch) = (cw as usize, ch as usize);
+                let lines = if new { read_picture(&columns(&c, cw, 0, cw / 2), cw / 2, ch) } else { read_picture(&c, cw, ch) }.unwrap();
+                let rows: Vec<Row> = ids.iter().enumerate().map(|(i, n)| Row { rank: i as u32 + 1, name: n.clone(), ..Default::default() }).collect();
+                hit += match_lines(&lines, &rows, "").players.len();
+                all += ids.len();
+            }
+            println!("{}: {hit} of {all} players, {} ms each", if new { "name column" } else { "whole board" }, t.elapsed().as_millis() / truth.len() as u128);
+        }
     }
 }

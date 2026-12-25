@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "finals-data"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
