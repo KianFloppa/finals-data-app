@@ -85,6 +85,7 @@ pub enum UserEvent {
 /// What a tray menu item does
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayAction {
+    Play,
     Open,
     Settings,
     ShowRank,
@@ -345,6 +346,7 @@ impl App {
         match a {
             TrayAction::Open => self.open_main(target, ""),
             TrayAction::Settings => self.open_main(target, "/app/"),
+            TrayAction::Play => start_game(),
             TrayAction::ShowRank => {
                 let _ = self.watch_tx.send(watch::Cmd::ShowRank);
             }
@@ -575,6 +577,7 @@ impl App {
                 self.start_ping(false);
             }
             "checkupdate" => self.check_update_now(),
+            "play" => start_game(),
             "resetsession" => {
                 let _ = self.watch_tx.send(watch::Cmd::ResetSession);
             }
@@ -1048,12 +1051,23 @@ fn main() {
     });
 }
 
+/// Asks Steam to start the game, the same as its Play button. Steam does everything else (updates, Proton, anti-cheat).
+fn start_game() {
+    if system::game_pid().is_some() {
+        log::log("start: the game runs already");
+        return;
+    }
+    log::log("start: asked Steam to start the game");
+    system::open_url("steam://rungameid/2073850");
+}
+
 /// The tray menu: the app first, Check for updates and Exit at the bottom, like Floppa StreamChat and Floppa Studio
 /// (a line keeps Update apart from Pause, they used to sit next to each other and got mixed up)
 fn tray_items(t: &TrayState) -> Vec<(traymenu::Item, TrayAction)> {
     let it = |label: String, line_above: bool, a: TrayAction| (traymenu::Item { label, line_above }, a);
     vec![
         it("Open FINALS DATA".into(), false, TrayAction::Open),
+        it("Start THE FINALS".into(), false, TrayAction::Play),
         it("Overlay settings".into(), false, TrayAction::Settings),
         it("Show my rank now".into(), false, TrayAction::ShowRank),
         it("Server status".into(), true, TrayAction::Servers),
