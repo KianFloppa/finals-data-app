@@ -1099,6 +1099,14 @@ fn make_tray(paused: bool, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) -
             };
             if let Some(a) = a {
                 let _ = p.lock().unwrap().send_event(UserEvent::TrayPick(a));
+                if matches!(a, TrayAction::Exit) {
+                    // Exit always works, even if the app itself hangs
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        log::log("exit: the app did not answer, ended anyway");
+                        std::process::exit(0);
+                    });
+                }
             }
         }))?
     };

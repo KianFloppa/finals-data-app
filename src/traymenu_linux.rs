@@ -2,7 +2,9 @@
 //! Same look as on Windows: true black, a thin line around, bold text, a highlight under the mouse.
 //!
 //! A Wayland window can't choose its place, so this uses layer surfaces (KDE Plasma has them): an invisible one over the
-//! whole screen, which tells where the mouse is and closes the menu on a click anywhere else, and the menu on top of it.
+//! whole screen, which gets every mouse event (a click outside the menu closes it), and the menu as a part of it (a subsurface
+//! that takes no clicks itself). Not two separate layers: then the desktop decides which one is in front, and with the
+//! invisible one in front every click would close the menu without picking anything (probably Kian's report, 2026-12-25).
 //! Its own connection and thread, gone as soon as the menu closes.
 use crate::traymenu::Item;
 use ab_glyph::{Font, FontRef, ScaleFont};
@@ -11,8 +13,8 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::protocol::{wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1 as shape_dev, wp_cursor_shape_manager_v1 as shape_mgr};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as frac_mgr, wp_fractional_scale_v1 as frac};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -112,13 +114,31 @@ pub fn draw(items: &[Item], hover: Option<usize>, scale: f32, w: usize, h: usize
     px
 }
 
+/// Only one menu at a time: a second right-click message for the same click must not open another one over it.
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Opens the menu. `x`, `y`: where the desktop says the click was (only used when the mouse can't be asked).
 pub fn show(x: i32, y: i32, items: Vec<Item>, on_pick: Arc<dyn Fn(usize) + Send + Sync>) {
-    let _ = std::thread::Builder::new().name("tray-menu".into()).spawn(move || {
-        if let Ok(Some(i)) = run(x, y, items) {
-            on_pick(i);
+    use std::sync::atomic::Ordering::SeqCst;
+    if OPEN.swap(true, SeqCst) {
+        return;
+    }
+    let r = std::thread::Builder::new().name("tray-menu".into()).spawn(move || {
+        let words: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        let r = run(x, y, items);
+        OPEN.store(false, SeqCst);
+        match r {
+            Ok((Some(i), _)) => {
+                crate::log::log(format!("tray menu: {}", words[i]));
+                on_pick(i);
+            }
+            Ok((None, why)) => crate::log::log(format!("tray menu closed: {why}")),
+            Err(e) => crate::log::log(format!("tray menu failed: {e}")),
         }
     });
+    if r.is_err() {
+        OPEN.store(false, SeqCst);
+    }
 }
 
 /// Can this desktop show the menu? (KDE Plasma on Wayland. Others keep their own menu: GNOME has no layer surfaces.)
@@ -135,9 +155,11 @@ pub fn supported() -> bool {
 
 struct Menu {
     surface: wl_surface::WlSurface,
-    layer: layer::ZwlrLayerSurfaceV1,
+    part: wl_subsurface::WlSubsurface,
     view: wp_viewport::WpViewport,
-    ready: bool,
+    /// left, top on the screen
+    at: (i32, i32),
+    since: Instant,
 }
 
 struct State {
@@ -146,13 +168,12 @@ struct State {
     screen: Option<(i32, i32)>,
     work: Option<(i32, i32)>,
     mouse: Option<(i32, i32)>,
-    on_menu: bool,
     hover: Option<usize>,
     scale: f32,
     redraw: bool,
     picked: Option<usize>,
     done: bool,
-    catcher: Option<wl_surface::WlSurface>,
+    why: &'static str,
     menu: Option<Menu>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -163,7 +184,6 @@ struct State {
 enum Which {
     Catcher,
     Probe,
-    Menu,
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -180,11 +200,13 @@ fn buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, w: i32, h: i32, px: &[u3
     Ok(b)
 }
 
-fn run(x: i32, y: i32, items: Vec<Item>) -> Res<Option<usize>> {
+/// What was picked, or why it closed without a pick.
+fn run(x: i32, y: i32, items: Vec<Item>) -> Res<(Option<usize>, &'static str)> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let qh = queue.handle();
     let comp: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
+    let subs: wl_subcompositor::WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
     let shell: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
     let views: wp_viewporter::WpViewporter = globals.bind(&qh, 1..=1, ())?;
@@ -196,13 +218,12 @@ fn run(x: i32, y: i32, items: Vec<Item>) -> Res<Option<usize>> {
         screen: None,
         work: None,
         mouse: None,
-        on_menu: false,
         hover: None,
         scale: 1.0,
         redraw: false,
         picked: None,
         done: false,
-        catcher: None,
+        why: "the desktop never answered",
         menu: None,
         pointer: None,
         keyboard: None,
@@ -226,7 +247,6 @@ fn run(x: i32, y: i32, items: Vec<Item>) -> Res<Option<usize>> {
     let (probe, probe_layer) = full(0, Which::Probe);
     let _frac = fracs.as_ref().map(|f| f.get_fractional_scale(&catcher, &qh, ()));
     let catcher_view = views.get_viewport(&catcher, &qh, ());
-    st.catcher = Some(catcher.clone());
     let clear = buffer(&shm, &qh, 1, 1, &[0])?;
     let start = Instant::now();
     let mut shown = false;
@@ -254,17 +274,21 @@ fn run(x: i32, y: i32, items: Vec<Item>) -> Res<Option<usize>> {
             );
             let (left, top) = place((mx, my), st.size, work);
             let surface = comp.create_surface(&qh, ());
-            let l = shell.get_layer_surface(&surface, None, shell::Layer::Overlay, "floppa-tray-menu".into(), &qh, Which::Menu);
-            l.set_anchor(layer::Anchor::Top | layer::Anchor::Left);
-            l.set_margin(top, 0, 0, left);
-            l.set_exclusive_zone(-1);
-            l.set_size(st.size.0 as u32, st.size.1 as u32);
+            let part = subs.get_subsurface(&surface, &catcher, &qh, ());
+            part.set_position(left, top);
+            part.set_desync();
+            // no clicks of its own: they all go to the layer below, which knows where the menu is
+            let none = comp.create_region(&qh, ());
+            surface.set_input_region(Some(&none));
+            none.destroy();
             let view = views.get_viewport(&surface, &qh, ());
-            surface.commit();
-            st.menu = Some(Menu { surface, layer: l, view, ready: false });
+            st.menu = Some(Menu { surface, part, view, at: (left, top), since: Instant::now() });
+            st.hover = st.mouse.and_then(|m| st.item_at(m));
+            st.redraw = true;
+            catcher.commit(); // the menu's place counts from here on
         }
         if let (true, Some(m)) = (st.redraw, &st.menu) {
-            if m.ready {
+            {
                 st.redraw = false;
                 let (w, h) = ((st.size.0 as f32 * st.scale).round() as i32, (st.size.1 as f32 * st.scale).round() as i32);
                 let b = buffer(&shm, &qh, w, h, &draw(&st.items, st.hover, st.scale, w as usize, h as usize))?;
@@ -296,16 +320,32 @@ fn run(x: i32, y: i32, items: Vec<Item>) -> Res<Option<usize>> {
         }
     }
     if let Some(m) = &st.menu {
-        m.layer.destroy();
+        m.view.destroy();
+        m.part.destroy();
         m.surface.destroy();
     }
     conn.flush()?;
-    Ok(st.picked)
+    Ok((st.picked, st.why))
 }
 
 impl State {
-    fn at(&self, y: f64) -> Option<usize> {
-        rows(&self.items).0.iter().position(|(a, b)| y >= *a as f64 && y < *b as f64)
+    /// The mouse on the menu itself (its edges and lines too)?
+    fn on_menu(&self, (x, y): (i32, i32)) -> bool {
+        self.menu.as_ref().is_some_and(|m| x >= m.at.0 && y >= m.at.1 && x < m.at.0 + self.size.0 && y < m.at.1 + self.size.1)
+    }
+    fn item_at(&self, p: (i32, i32)) -> Option<usize> {
+        let y = (p.1 - self.menu.as_ref()?.at.1) as f32;
+        self.on_menu(p).then(|| rows(&self.items).0.iter().position(|(a, b)| y >= *a && y < *b)).flatten()
+    }
+    fn close(&mut self, why: &'static str) {
+        self.done = true;
+        self.why = why;
+    }
+    fn moved(&mut self, x: f64, y: f64) {
+        let p = (x.floor() as i32, y.floor() as i32);
+        self.mouse = Some(p);
+        let h = self.item_at(p);
+        self.set_hover(h);
     }
     fn set_hover(&mut self, h: Option<usize>) {
         if h != self.hover {
@@ -324,15 +364,9 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, Which> for State {
                 match which {
                     Which::Catcher => st.screen = Some(s),
                     Which::Probe => st.work = Some(s),
-                    Which::Menu => {
-                        if let Some(m) = &mut st.menu {
-                            m.ready = true;
-                        }
-                        st.redraw = true;
-                    }
                 }
             }
-            layer::Event::Closed => st.done = true,
+            layer::Event::Closed if *which == Which::Catcher => st.close("by the desktop"),
             _ => {}
         }
     }
@@ -354,36 +388,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(st: &mut Self, p: &wl_pointer::WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         const LEFT: u32 = 0x110;
         match e {
-            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 if let Some(m) = &st.shapes {
                     let d = m.get_pointer(p, qh, ());
                     d.set_shape(serial, shape_dev::Shape::Default);
                     d.destroy();
                 }
-                st.on_menu = st.menu.as_ref().is_some_and(|m| m.surface.id() == surface.id());
-                if st.on_menu {
-                    let h = st.at(surface_y);
-                    st.set_hover(h);
-                } else if st.mouse.is_none() {
-                    st.mouse = Some((surface_x as i32, surface_y as i32));
-                }
+                st.moved(surface_x, surface_y);
             }
-            wl_pointer::Event::Leave { .. } => {
-                st.on_menu = false;
-                st.set_hover(None);
-            }
-            wl_pointer::Event::Motion { surface_y, .. } if st.on_menu => {
-                let h = st.at(surface_y);
-                st.set_hover(h);
-            }
+            wl_pointer::Event::Leave { .. } => st.set_hover(None),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => st.moved(surface_x, surface_y),
             wl_pointer::Event::Button { button, state: WEnum::Value(s), .. } => {
-                if st.on_menu {
-                    if s == wl_pointer::ButtonState::Released && button == LEFT && st.hover.is_some() {
-                        st.picked = st.hover;
+                let Some(m) = st.mouse else { return };
+                if st.on_menu(m) {
+                    if s == wl_pointer::ButtonState::Released && button == LEFT && st.item_at(m).is_some() {
+                        st.picked = st.item_at(m);
                         st.done = true;
                     }
-                } else if s == wl_pointer::ButtonState::Pressed && st.menu.is_some() {
-                    st.done = true;
+                } else if s == wl_pointer::ButtonState::Pressed && st.menu.as_ref().is_some_and(|m| m.since.elapsed() > Duration::from_millis(250)) {
+                    st.close("a click beside it"); // the rest of the click that opened it does not count
                 }
             }
             _ => {}
@@ -395,7 +418,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(st: &mut Self, _: &wl_keyboard::WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         const ESC: u32 = 1;
         if let wl_keyboard::Event::Key { key: ESC, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = e {
-            st.done = true;
+            st.close("Escape");
         }
     }
 }
@@ -415,6 +438,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_region::WlRegion);
+delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
@@ -434,5 +460,12 @@ mod tests {
         assert_eq!(place((1500, 1060), (220, 121), work), (1500, 915)); // over the panel, not on it
         assert_eq!(place((1900, 1060), (220, 121), work), (1680, 915)); // at the right edge: to the left of the mouse
         assert_eq!(place((100, 20), (220, 121), (0, 44, 1920, 1080)), (100, 44)); // a panel at the top
+    }
+    /// By hand on a real KDE desktop (or KWin alone): opens the menu, prints what was picked.
+    #[test]
+    #[ignore]
+    fn open_it() {
+        let it = |l: &str| Item { label: l.into(), line_above: false };
+        println!("picked {:?}", run(600, 500, vec![it("Open"), it("Check for updates"), it("Exit")]).unwrap());
     }
 }
