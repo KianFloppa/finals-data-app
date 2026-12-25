@@ -25,8 +25,6 @@ mod system;
 mod traymenu;
 #[cfg(target_os = "linux")]
 mod linuxtray;
-#[cfg(target_os = "linux")]
-mod traymenu_linux;
 mod update;
 mod watch;
 
@@ -1100,7 +1098,7 @@ fn make_tray(paused: bool, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) -
         let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok()?;
         TrayIconBuilder::new().with_tooltip(tray_tip(paused)).with_icon(icon).build().ok()?
     };
-    // KDE: the same custom menu; other desktops draw it themselves (linuxtray.rs)
+    // the desktop draws the menu itself (linuxtray.rs)
     #[cfg(target_os = "linux")]
     let icon = {
         let (s1, s2) = (state.clone(), state.clone());

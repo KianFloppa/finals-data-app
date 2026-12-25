@@ -1,7 +1,7 @@
 //! The tray icon's right-click menu on Windows, drawn by the app in the same look as Floppa StreamChat's and Floppa
 //! Studio's tray menus (true black, a thin line around, larger bold text, a highlight under the mouse) instead of the
 //! plain Windows menu, which can't be styled. Copied from Floppa StreamChat (src/traymenu.rs, MIT). Linux: linuxtray.rs
-//! (KDE Plasma: the same look, traymenu_linux.rs; other desktops draw tray menus themselves).
+//! (the desktop draws the menu there).
 //! It is a small native popup on its own thread: it opens at the mouse, closes when it loses the focus, on Escape,
 //! or after a pick, and then calls `on_pick` with the item's number (separators not counted).
 

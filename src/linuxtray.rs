@@ -1,13 +1,8 @@
-//! The tray icon on Linux, the same code in every KianFloppa app (Floppa Launcher has it as trayitem.rs).
-//!
-//! KDE Plasma (FloppaOS): our own tray entry without a menu, so Plasma tells us about the right click and the app opens
-//! its own black menu, the same as on Windows (traymenu_linux.rs). Everywhere else (GNOME, X11) the desktop draws tray
-//! menus and an app can't change that, so ksni hands it the same words.
+//! The tray icon on Linux. The desktop draws the menu itself (KDE, GNOME and the others), from our words: ksni. Until 1.7.0
+//! KDE got a black menu of our own, which on KDE 6.8 closed itself again right after it opened.
 use crate::traymenu::Item;
-use crate::traymenu_linux as popup;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use zbus::blocking::{Connection, connection, fdo::DBusProxy};
+use std::sync::Arc;
+use zbus::blocking::Connection;
 
 pub enum Click {
     Left,
@@ -26,13 +21,7 @@ struct Look {
 }
 
 #[derive(Clone)]
-pub struct Tray(Kind);
-
-#[derive(Clone)]
-enum Kind {
-    Own { look: Arc<Mutex<Look>>, con: Arc<Mutex<Option<Connection>>> },
-    Desktop(ksni::blocking::Handle<Plain>),
-}
+pub struct Tray(ksni::blocking::Handle<Plain>);
 
 fn argb(mut rgba: Vec<u8>, w: u32, h: u32) -> Pix {
     for px in rgba.chunks_exact_mut(4) {
@@ -44,16 +33,9 @@ fn argb(mut rgba: Vec<u8>, w: u32, h: u32) -> Pix {
 /// Shows the icon. `menu` is asked for the items each time the menu opens. None: there is no way to show one.
 pub fn start(id: &str, title: &str, rgba: Vec<u8>, w: u32, h: u32, menu: Menu, on: On) -> Option<Tray> {
     let look = Look { title: title.into(), pix: argb(rgba, w, h) };
-    if popup::supported() {
-        let (look, con) = (Arc::new(Mutex::new(look)), Arc::new(Mutex::new(None)));
-        let item = Own { id: id.into(), look: look.clone(), menu, on };
-        let c2 = con.clone();
-        std::thread::Builder::new().name("tray".into()).spawn(move || run(item, c2)).ok()?;
-        return Some(Tray(Kind::Own { look, con }));
-    }
     use ksni::blocking::TrayMethods;
     let h = Plain { id: id.into(), look, menu, on }.assume_sni_available(true).spawn().ok()?;
-    Some(Tray(Kind::Desktop(h)))
+    Some(Tray(h))
 }
 
 /// A Wayland window can't hide itself, come back or come to the front; through Xwayland (every desktop with Wayland
@@ -80,132 +62,20 @@ pub fn has_place() -> bool {
 impl Tray {
     /// The text when the mouse is over the icon.
     pub fn set_tooltip(&self, text: &str) {
-        match &self.0 {
-            Kind::Own { look, .. } => {
-                look.lock().unwrap().title = text.into();
-                self.tell(&["NewTitle", "NewToolTip"]);
-            }
-            Kind::Desktop(h) => {
-                h.update(|p| p.look.title = text.into());
-            }
-        }
+        self.0.update(|p| p.look.title = text.into());
     }
     pub fn set_icon(&self, rgba: Vec<u8>, w: u32, h: u32) {
         let pix = argb(rgba, w, h);
-        match &self.0 {
-            Kind::Own { look, .. } => {
-                look.lock().unwrap().pix = pix;
-                self.tell(&["NewIcon"]);
-            }
-            Kind::Desktop(h) => {
-                h.update(|p| p.look.pix = pix);
-            }
-        }
+        self.0.update(|p| p.look.pix = pix);
     }
-    /// The menu's words changed (only the desktop's own menu keeps a copy).
+    /// The menu's words changed: the desktop keeps a copy.
     pub fn refresh(&self) {
-        if let Kind::Desktop(h) = &self.0 {
-            h.update(|_| ());
-        }
+        self.0.update(|_| ());
     }
-    fn tell(&self, signals: &[&str]) {
-        let Kind::Own { con, .. } = &self.0 else { return };
-        let c = con.lock().unwrap().clone();
-        for s in signals {
-            if let Some(c) = &c {
-                let _ = c.emit_signal(None::<&str>, "/StatusNotifierItem", "org.kde.StatusNotifierItem", *s, &());
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- KDE Plasma
-struct Own {
-    id: String,
-    look: Arc<Mutex<Look>>,
-    menu: Menu,
-    on: On,
-}
-
-#[zbus::interface(name = "org.kde.StatusNotifierItem")]
-impl Own {
-    #[zbus(property)]
-    fn category(&self) -> &str {
-        "ApplicationStatus"
-    }
-    #[zbus(property)]
-    fn id(&self) -> &str {
-        &self.id
-    }
-    #[zbus(property)]
-    fn title(&self) -> String {
-        self.look.lock().unwrap().title.clone()
-    }
-    #[zbus(property)]
-    fn status(&self) -> &str {
-        "Active"
-    }
-    #[zbus(property)]
-    fn window_id(&self) -> i32 {
-        0
-    }
-    #[zbus(property)]
-    fn icon_name(&self) -> &str {
-        ""
-    }
-    #[zbus(property)]
-    fn icon_pixmap(&self) -> Vec<Pix> {
-        vec![self.look.lock().unwrap().pix.clone()]
-    }
-    #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<Pix>, String, String) {
-        (String::new(), vec![], self.look.lock().unwrap().title.clone(), String::new())
-    }
-    #[zbus(property)]
-    fn item_is_menu(&self) -> bool {
-        false
-    }
-    /// KDE's word for "this one has no menu for you"
-    #[zbus(property)]
-    fn menu(&self) -> zbus::zvariant::ObjectPath<'static> {
-        zbus::zvariant::ObjectPath::from_static_str_unchecked("/NO_DBUSMENU")
-    }
-    fn activate(&self, _x: i32, _y: i32) {
-        (self.on)(Click::Left)
-    }
-    fn secondary_activate(&self, _x: i32, _y: i32) {}
-    fn context_menu(&self, x: i32, y: i32) {
-        let on = self.on.clone();
-        popup::show(x, y, (self.menu)(), Arc::new(move |i| on(Click::Item(i))));
-    }
-    fn scroll(&self, _delta: i32, _orientation: &str) {}
-    fn provide_xdg_activation_token(&self, _token: String) {}
 }
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 
-fn run(item: Own, out: Arc<Mutex<Option<Connection>>>) {
-    let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
-    let open = || -> zbus::Result<(Connection, DBusProxy<'static>)> {
-        let c = connection::Builder::session()?.serve_at("/StatusNotifierItem", item)?.name(name.as_str())?.build()?;
-        let bus = DBusProxy::new(&c)?;
-        Ok((c, bus))
-    };
-    let Ok((c, bus)) = open() else { return };
-    *out.lock().unwrap() = Some(c.clone());
-    // the tray's owner changes when Plasma restarts, and at login it may start after us: tell each new one about the icon
-    let mut owner = String::new();
-    loop {
-        let now = WATCHER.try_into().ok().and_then(|w| bus.get_name_owner(w).ok()).map(|o| o.to_string()).unwrap_or_default();
-        let add = || c.call_method(Some(WATCHER), "/StatusNotifierWatcher", Some(WATCHER), "RegisterStatusNotifierItem", &(name.as_str(),)).is_ok();
-        if now != owner && (now.is_empty() || add()) {
-            owner = now;
-        }
-        std::thread::sleep(Duration::from_secs(if owner.is_empty() { 1 } else { 5 }));
-    }
-}
-
-// ---------------------------------------------------------------- every other desktop: its own menu, our words
 struct Plain {
     id: String,
     look: Look,
