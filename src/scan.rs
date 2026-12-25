@@ -540,6 +540,24 @@ pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> (String, bool) {
     (leader.label.clone(), false)
 }
 
+/// The mode's name, if it is written on the scoreboard. A line with an Embark ID is a player, whatever they are called.
+fn mode_on_screen(lines: &[String]) -> Option<&'static str> {
+    let text: Vec<String> = lines.iter().filter(|l| embark_ids(std::slice::from_ref(*l)).is_empty()).map(|l| l.to_uppercase()).collect();
+    let has = |w: &str| text.iter().any(|l| l.contains(w));
+    [("JINGLE BLAST", "Blast Off"), ("BLAST OFF", "Blast Off"), ("TEAM DEATHMATCH", "Team Deathmatch"), ("POWER SHIFT", "PowerShift"),
+     ("POWERSHIFT", "PowerShift"), ("POINT BREAK", "Point Break"), ("QUICK CASH", "Quick Cash"), ("WORLD TOUR", "World Tour")]
+        .into_iter()
+        .find(|(w, _)| has(w))
+        .map(|(_, m)| m)
+}
+
+/// Modes with ten players (5v5). With 11 or more names on the scoreboard it is none of them: Jingle Blast (the Blast Off
+/// board) is 6v6, and its players are also on the PowerShift and Team Deathmatch boards, so counting alone got it wrong.
+fn too_many_for(label: &str, ids: usize) -> bool {
+    let l: String = label.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    ids >= 11 && matches!(l.as_str(), "powershift" | "teamdeathmatch")
+}
+
 fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache) {
     loop {
         std::thread::sleep(Duration::from_secs(10));
@@ -702,7 +720,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     let st = store.lock().unwrap().clone();
                     let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
                     earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
-                    let before: Vec<String> = earlier.iter().flat_map(|e| e.2.iter().cloned()).collect();
+                    let before: Vec<Vec<String>> = earlier.iter().map(|e| e.2.clone()).collect();
                     let look = |lines: &[String]| reading(lines, &before, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
                     let mut found = look(&lines);
                     let mut log_line = format!("{} rows, {}", lines.len(), found.log);
@@ -781,10 +799,10 @@ struct Reading {
 }
 
 /// Matches the text read from the screen with Ranked and every mode board, and builds the panel.
-fn reading(lines: &[String], earlier: &[String], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+fn reading(lines: &[String], earlier: &[Vec<String>], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
     // whether this is a scoreboard, and how many are on it, says this reading alone; who they are, the earlier ones too
     let scan = match_lines(lines, &b.rows, me);
-    let all: Vec<String> = if scan.is_scoreboard() { lines.iter().chain(earlier).cloned().collect() } else { lines.to_vec() };
+    let all: Vec<String> = if scan.is_scoreboard() { lines.iter().chain(earlier.iter().flatten()).cloned().collect() } else { lines.to_vec() };
     let scan = Scan { players: match_lines(&all, &b.rows, me).players, ..scan };
     let mut hits = vec![BoardHits { label: "Ranked".into(), ranked: true, unit: b.unit.clone(), players: scan.players.clone() }];
     if scan.is_scoreboard() {
@@ -797,12 +815,23 @@ fn reading(lines: &[String], earlier: &[String], b: &Board, st: &HashMap<String,
     }
     // which mode: the setting, or (auto) the board most players here are on
     let auto = lobby_board.eq_ignore_ascii_case("auto");
+    // the most names one reading of this match had: a single reading often misses one or two
+    let most = earlier.iter().map(|e| match_lines(e, &[], me).ids).max().unwrap_or(0).max(scan.ids);
+    let possible: Vec<BoardHits> = hits
+        .iter()
+        .filter(|h| !too_many_for(&h.label, most))
+        .map(|h| BoardHits { label: h.label.clone(), ranked: h.ranked, unit: h.unit.clone(), players: h.players.clone() })
+        .collect();
+    let guess = match mode_on_screen(lines) {
+        Some(m) => (hits.iter().find(|h| h.label.replace(' ', "").eq_ignore_ascii_case(&m.replace(' ', ""))).map_or(m.to_string(), |h| h.label.clone()), true),
+        None => auto_board(&possible, last_change.filter(|l| !too_many_for(l, most))),
+    };
     let chosen = match lobby_board.to_lowercase().as_str() {
-        "auto" => auto_board(&hits, last_change).0,
+        "auto" => guess.0.clone(),
         "ranked" => "Ranked".to_string(),
         _ => lobby_board.to_string(),
     };
-    let sure = !auto || auto_board(&hits, last_change).1;
+    let sure = !auto || guess.1;
     let players = lobby_panel(&hits, &chosen, lobby_best);
     let log = format!(
         "{} player IDs, own ID {}, {} ranked, {} on any board ({} boards), mode {chosen}{}",
@@ -1243,6 +1272,26 @@ mod tests {
         assert!(scan.me_seen && scan.is_scoreboard() && scan.players.is_empty(), "ids {} me {}", scan.ids, scan.me_seen);
     }
 
+    #[test]
+    fn twelve_players_are_not_power_shift() {
+        // a real Jingle Blast match, 2026-12-25: shown as PowerShift, because more of its players are on that board
+        assert!(too_many_for("PowerShift", 12) && too_many_for("Power Shift", 11) && too_many_for("Team Deathmatch", 12));
+        assert!(!too_many_for("PowerShift", 10) && !too_many_for("Blast Off", 12) && !too_many_for("Ranked", 12));
+        let l = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(mode_on_screen(&l(&["Jingle Blast", "OCAMS#0662 13"])), Some("Blast Off"));
+        assert_eq!(mode_on_screen(&l(&["M POWERSHIFT#0662 13", "SCOREBOARD"])), None);
+        let ids: Vec<String> = (0..12).map(|i| format!("PLAYER{}#{:04}", (b'A' + i) as char, 1000 + i as u32 * 7)).collect();
+        let on = |n: usize| Board { rows: ids.iter().take(n).enumerate().map(|(i, id)| row(i as u32 + 1, id, "", 1)).collect(), ..Default::default() };
+        let mut ranked = on(0);
+        ranked.info.season = 12;
+        let b = |slug: &str, name: &str| embark::BoardInfo { slug: slug.into(), name: name.into(), season: 12, ..Default::default() };
+        ranked.live = vec![b("s12ps", "PowerShift"), b("s12bo", "Blast Off")];
+        let st: HashMap<String, (Instant, Arc<Board>)> = HashMap::from([("s12ps".into(), (Instant::now(), Arc::new(on(6)))), ("s12bo".into(), (Instant::now(), Arc::new(on(3))))]);
+        assert_eq!(reading(&ids, &[], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+        assert_eq!(reading(&ids[..10], &[], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
+        // this reading missed two, an earlier one of the match had all twelve
+        assert_eq!(reading(&ids[..10], &[ids.clone()], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+    }
     #[test]
     fn the_real_german_windows_reading() {
         // lobby-ranks-last.txt from a real match on German Windows, 2026-12-14 12:59 (the "#" read as "Ä", "$*", "i*")
