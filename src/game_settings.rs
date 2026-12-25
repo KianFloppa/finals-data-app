@@ -18,6 +18,9 @@ pub enum Kind {
     Window,
     /// a word in the file: (word, name in the menu). Only words that are known to be right.
     Choice(&'static [(&'static str, &'static str)]),
+    /// Like Choice, for words that Embark renames with new versions (FSR2, FSR3, FSR): the known ones, plus every word
+    /// this player's own file has had (learn()). Only words the game takes for sure are ever written.
+    Words(&'static [(&'static str, &'static str)]),
 }
 
 pub struct Def {
@@ -36,6 +39,71 @@ const ONLY_IF_THERE: &[&str] = &["RTXGIQuality", "RTXGIResolutionQuality", "Moti
 /// The menu's "In-Game Performance Overlay": its exact name in the file is not documented, so it is looked up.
 const PERF_OVERLAY: &str = "@PerformanceOverlay";
 
+/// The menu's "Resolution Scaling Method"
+const UPSCALER: &str = "ResolutionScalingMethod";
+/// The game picks an upscaler by itself unless this is True
+const UPSCALER_BY_USER: &str = "bResolutionScalingMethodSelectedByUser";
+const MODES: &[(&str, &str)] = &[("Quality", "Quality"), ("Balanced", "Balanced"), ("Performance", "Performance")];
+
+fn words_path() -> PathBuf {
+    data_dir().join("words.txt")
+}
+
+fn seen() -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(words_path()).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+fn is_word(v: &str) -> bool {
+    v.len() <= 40 && v.starts_with(|c: char| c.is_ascii_alphabetic()) && v.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// (word, name) of a Words setting, always in the same order: the known ones, then the player's own as they came.
+fn words(d: &Def) -> Vec<(String, String)> {
+    let Kind::Words(known) = d.kind else { return vec![] };
+    let mut all: Vec<(String, String)> = known.iter().map(|(w, n)| (w.to_string(), n.to_string())).collect();
+    for (k, w) in seen() {
+        if k == d.key && !all.iter().any(|(a, _)| a.eq_ignore_ascii_case(&w)) {
+            let name = nice(&w);
+            all.push((w, name));
+        }
+    }
+    all
+}
+
+fn nice(w: &str) -> String {
+    let u = w.to_ascii_uppercase();
+    if let Some(n) = u.strip_prefix("FSR") {
+        return format!("AMD FSR {n}").trim_end().to_string();
+    }
+    match u.as_str() {
+        "DLSS" => "NVIDIA DLSS".into(),
+        "NATIVEAA" => "Native AA".into(),
+        "ANTIALIASING" => "Anti-Aliasing (full resolution)".into(),
+        "ULTRAPERFORMANCE" => "Ultra Performance".into(),
+        "ULTRAQUALITY" => "Ultra Quality".into(),
+        _ => w.to_string(),
+    }
+}
+
+/// Notes the words the game itself wrote, from its file now and from the backups.
+fn learn(ini: &Ini) {
+    let (mut all, before) = (seen(), seen().len());
+    let old: Vec<Ini> = if before == 0 { backups().iter().filter_map(|b| Ini::load(b)).collect() } else { vec![] };
+    for d in defs() {
+        let Kind::Words(known) = d.kind else { continue };
+        for i in old.iter().chain([ini]) {
+            let Some(w) = i.get(d.section, d.key).filter(|w| is_word(w)) else { continue };
+            if !known.iter().any(|(k, _)| k.eq_ignore_ascii_case(&w)) && !all.iter().any(|(k, v)| k == d.key && v.eq_ignore_ascii_case(&w)) {
+                all.push((d.key.to_string(), w));
+            }
+        }
+    }
+    if all.len() > before && std::fs::create_dir_all(data_dir()).is_ok() {
+        let _ = std::fs::write(words_path(), all.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>());
+    }
+}
+
 /// The setting's name in this file (None: the player's game does not have it).
 fn name_in(ini: &Ini, d: &Def) -> Option<String> {
     if d.key == PERF_OVERLAY {
@@ -44,7 +112,7 @@ fn name_in(ini: &Ini, d: &Def) -> Option<String> {
             k.contains("overlay") && (k.contains("perf") || k.contains("stat"))
         });
     }
-    (!ONLY_IF_THERE.contains(&d.key) || ini.get(d.section, d.key).is_some()).then(|| d.key.to_string())
+    (!(ONLY_IF_THERE.contains(&d.key) || matches!(d.kind, Kind::Words(_))) || ini.get(d.section, d.key).is_some()).then(|| d.key.to_string())
 }
 
 fn read(ini: &Ini, d: &Def) -> Option<String> {
@@ -55,6 +123,7 @@ fn offered(ini: &Ini, d: &Def) -> bool {
     match (&d.kind, read(ini, d)) {
         // a number where a word is expected: another version of the game, so hands off
         (Kind::Choice(_), Some(v)) => !v.is_empty() && v.chars().all(|c| c.is_ascii_alphabetic()),
+        (Kind::Words(_), Some(v)) => is_word(&v),
         (_, _) => name_in(ini, d).is_some(),
     }
 }
@@ -65,7 +134,7 @@ fn housekeeping(key: &str) -> bool {
     ["last", "window", "desired", "preferred"].iter().any(|p| k.starts_with(p)) || k.ends_with("version") || k.contains("benchmark")
 }
 
-/// The rest of the menu's settings in the file (upscaler, its quality, and whatever a new season adds): not changed one
+/// The rest of the menu's settings in the file (DLSS model, and whatever a new season adds): not changed one
 /// by one here, but kept by the lock and by "my settings".
 fn others(ini: &Ini) -> Vec<(String, String)> {
     let mine: Vec<String> = defs().iter().filter(|d| d.section == EM).flat_map(|d| {
@@ -89,6 +158,11 @@ pub fn defs() -> Vec<Def> {
         Def { section: EM, key: "bUseHDRDisplayOutput", label: "HDR", group: "Display", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "bAntiLag2Enabled", label: "AMD Anti-Lag 2", group: "Display", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "FrameRateLimit", label: "Frame Rate Limit (0 = no limit)", group: "Display", kind: Kind::Number { min: 0.0, max: 1000.0, float: true }, also: &[] },
+        Def { section: EM, key: UPSCALER, label: "Resolution Scaling Method", group: "Resolution scaling", kind: Kind::Words(&[("TAAU", "TAAU"), ("XeSS", "Intel XeSS")]), also: &[] },
+        Def { section: EM, key: "FSRMode", label: "AMD FSR Quality", group: "Resolution scaling", kind: Kind::Words(MODES), also: &[] },
+        Def { section: EM, key: "DLSSMode", label: "NVIDIA DLSS Quality", group: "Resolution scaling", kind: Kind::Words(&[("Auto", "Auto"), ("Quality", "Quality"), ("Balanced", "Balanced"), ("Performance", "Performance")]), also: &[] },
+        Def { section: EM, key: "XeSSMode", label: "Intel XeSS Quality", group: "Resolution scaling", kind: Kind::Words(MODES), also: &[] },
+        Def { section: EM, key: "FSRFrameGenerationMode", label: "AMD FSR Frame Generation", group: "Resolution scaling", kind: Kind::Words(&[("Off", "Off"), ("On", "On")]), also: &[] },
         Def { section: SG, key: "sg.ResolutionQuality", label: "Upscaled Resolution (%)", group: "Resolution scaling", kind: Kind::Number { min: 25.0, max: 100.0, float: false }, also: &[] },
         Def { section: EM, key: "bUseDynamicResolution", label: "Dynamic resolution", group: "Resolution scaling", kind: Kind::Bool, also: &[] },
         lvl("sg.ViewDistanceQuality", "View Distance"),
@@ -234,6 +308,10 @@ pub fn format(d: &Def, v: f64) -> String {
         Kind::Number { float: true, .. } => format!("{v:.6}"),
         Kind::Bool => if v != 0.0 { "True".into() } else { "False".into() },
         Kind::Choice(all) => all[(v.max(0.0) as usize).min(all.len() - 1)].0.into(),
+        Kind::Words(_) => {
+            let all = words(d);
+            all[(v.max(0.0) as usize).min(all.len() - 1)].0.clone()
+        }
         _ => format!("{}", v.round() as i64),
     }
 }
@@ -242,6 +320,7 @@ pub fn value(d: &Def, raw: &str) -> Option<f64> {
     match d.kind {
         Kind::Bool => Some(if raw.eq_ignore_ascii_case("true") { 1.0 } else { 0.0 }),
         Kind::Choice(all) => all.iter().position(|(w, _)| w.eq_ignore_ascii_case(raw)).map(|i| i as f64),
+        Kind::Words(_) => words(d).iter().position(|(w, _)| w.eq_ignore_ascii_case(raw)).map(|i| i as f64),
         _ => raw.parse().ok(),
     }
 }
@@ -440,6 +519,9 @@ pub fn state() -> Value {
     let p = path();
     let ini = Ini::load(&p);
     let meta = std::fs::metadata(&p).ok();
+    if let Some(i) = &ini {
+        learn(i);
+    }
     let mine = Ini::load(&mine_path());
     let values = |i: &Ini| -> serde_json::Map<String, Value> {
         defs().iter().filter_map(|d| read(i, d).and_then(|r| value(d, &r)).map(|v| (d.key.to_string(), json!(v)))).collect()
@@ -454,8 +536,13 @@ pub fn state() -> Value {
                 Kind::Number { min, max, .. } => ("number", min, max),
                 Kind::Window => ("window", 0.0, 2.0),
                 Kind::Choice(all) => ("choice", 0.0, all.len() as f64 - 1.0),
+                Kind::Words(_) => ("choice", 0.0, words(d).len() as f64 - 1.0),
             };
-            let options: Vec<&str> = if let Kind::Choice(all) = d.kind { all.iter().map(|(_, n)| *n).collect() } else { vec![] };
+            let options: Vec<String> = match d.kind {
+                Kind::Choice(all) => all.iter().map(|(_, n)| n.to_string()).collect(),
+                Kind::Words(_) => words(d).into_iter().map(|(_, n)| n).collect(),
+                _ => vec![],
+            };
             json!({"options": options, "key": d.key, "label": d.label, "group": d.group, "kind": kind, "min": min, "max": max})
         })
         .collect();
@@ -475,6 +562,7 @@ pub fn state() -> Value {
         "differ": differ,
         "backups": backups().len(),
         "others": ini.as_ref().map(others).unwrap_or_default(),
+        "linux": linux(),
     })
 }
 
@@ -492,16 +580,44 @@ pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String
             Kind::Number { min, max, .. } => (min, max),
             Kind::Window => (0.0, 2.0),
             Kind::Choice(all) => (0.0, all.len() as f64 - 1.0),
+            Kind::Words(_) => (0.0, words(&d).len() as f64 - 1.0),
         };
         let v = v.clamp(lo, hi);
         let s = format(&d, v);
         let Some(name) = name_in(&ini, &d) else { continue };
+        if d.key == UPSCALER && ini.get(EM, UPSCALER).as_deref() != Some(s.as_str()) && ini.get(EM, UPSCALER_BY_USER).is_some() {
+            ini.set(EM, UPSCALER_BY_USER, "True");
+        }
         ini.set(d.section, &name, &s);
         for a in d.also {
             ini.set(d.section, a, &s);
         }
     }
     save(&ini)
+}
+
+const FLOPPAOS_AMD: &str = "/usr/bin/floppaos-amd";
+
+/// Linux with an AMD card: what the "FSR 4 on Linux" card needs. This app never changes Steam or Proton: on FloppaOS that is
+/// the job of its AMD graphics page, elsewhere the player's own launch options, so nothing can overwrite anything.
+fn linux() -> Value {
+    if !cfg!(target_os = "linux") {
+        return Value::Null;
+    }
+    let amd = std::fs::read_dir("/sys/class/drm").is_ok_and(|r| {
+        r.flatten().any(|e| std::fs::read_to_string(e.path().join("device/vendor")).is_ok_and(|v| v.trim() == "0x1002"))
+    });
+    if !amd {
+        return Value::Null;
+    }
+    json!({"floppaos": std::path::Path::new(FLOPPAOS_AMD).exists()})
+}
+
+/// Opens FloppaOS's AMD graphics page.
+pub fn open_amd() -> Result<(), String> {
+    let mut c = std::process::Command::new(FLOPPAOS_AMD).spawn().map_err(|_| "AMD graphics could not be opened.".to_string())?;
+    std::thread::spawn(move || c.wait());
+    Ok(())
 }
 
 pub fn save_mine() -> Result<(), String> {
@@ -599,6 +715,20 @@ mod tests {
         save_values(&gi).unwrap();
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("RTXGIQuality=Static\r\nRTXGIResolutionQuality=0\r\n") && !t.contains("MotionBlurMode"));
+        // the upscaler: this game's own words are learned, a word it never wrote is never offered, and nothing new is added
+        let find = |k: &str| state()["defs"].as_array().unwrap().iter().find(|d| d["key"] == k).cloned();
+        assert!(find("ResolutionScalingMethod").is_none() && find("FSRMode").is_none());
+        std::fs::write(&file, start.replace("Version=7", "ResolutionScalingMethod=FSR\r\nbResolutionScalingMethodSelectedByUser=False\r\nFSRMode=NativeAA\r\nVersion=7")).unwrap();
+        assert_eq!(find("ResolutionScalingMethod").unwrap()["options"], json!(["TAAU", "Intel XeSS", "AMD FSR"]));
+        assert_eq!(find("FSRMode").unwrap()["options"], json!(["Quality", "Balanced", "Performance", "Native AA"]));
+        assert_eq!(state()["values"]["FSRMode"], json!(3.0));
+        save_values(&serde_json::from_value(json!({"ResolutionScalingMethod": 0, "FSRMode": 0, "XeSSMode": 0})).unwrap()).unwrap();
+        let t = std::fs::read_to_string(&file).unwrap();
+        assert!(t.contains("ResolutionScalingMethod=TAAU\r\nbResolutionScalingMethodSelectedByUser=True\r\nFSRMode=Quality\r\n") && !t.contains("XeSSMode"));
+        save_values(&serde_json::from_value(json!({"ResolutionScalingMethod": 2})).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("ResolutionScalingMethod=FSR\r\n"));
+        std::fs::write(&file, start.replace("Version=7", "FSRMode=2\r\nVersion=7")).unwrap();
+        assert!(find("FSRMode").is_none());
         // the performance overlay under whatever name this game gives it, the upscaler kept as it is, all of it put back
         std::fs::write(&file, start.replace("Version=7", "PerfOverlayMode=Off\r\nResolutionScalingMethod=FSR9\r\nLastX=1\r\nVersion=7")).unwrap();
         save_mine().unwrap();
@@ -606,7 +736,7 @@ mod tests {
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("PerfOverlayMode=Detailed") && !t.contains('@'));
         assert_eq!(state()["values"]["@PerformanceOverlay"], json!(0.0));
-        assert_eq!(state()["others"], json!([["ResolutionScalingMethod", "FSR9"]]));
+        assert_eq!(state()["others"], json!([]));
         lock(true).unwrap();
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, t.replace("FSR9", "TAAU").replace("Detailed", "Off").replace("LastX=1", "LastX=2")).unwrap();

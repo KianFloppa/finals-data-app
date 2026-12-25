@@ -591,6 +591,7 @@ impl App {
                         game_settings::open_folder();
                         Ok(None)
                     }
+                    "amd" => game_settings::open_amd().map(|_| None),
                     _ => Ok(None),
                 };
                 let msg = match (op, &result) {

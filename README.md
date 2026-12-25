@@ -21,10 +21,13 @@ Written in Rust.
 - **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
   "This is me" on a player page also sets the name the overlay watches.
 - **Game settings tab:** THE FINALS' own menu settings (window mode, resolution, frame rate limit, VSync, Anti-Lag 2,
-  every quality setting, RTX Global Illumination, mouse smoothing and more) and a Comp preset, in its settings file, GameUserSettings.ini. A backup before every save,
+  the upscaler and its quality, every quality setting, RTX Global Illumination, mouse smoothing and more) and a Comp preset, in its settings file, GameUserSettings.ini. A backup before every save,
   Undo, a lock so the game can't overwrite your values, and your own saved set to put back after a patch resets it. The
   game reads the file only when it starts; nothing touches the running game, and Engine.ini is never changed. Same editor
   as Floppa Boost (its `src/finals_settings.rs` is the original). Linux: found inside the Steam Proton prefix (app 2073850).
+  Upscaler names change between versions of the game, so only known words and words the game itself wrote are offered
+  (`words.txt` next to the backups). Linux with an AMD card: the page explains how to check FSR 4; the app never changes
+  Steam or Proton itself, on FloppaOS it opens FloppaOS's AMD graphics page.
 - **Stream overlay for OBS:** the app serves the FINALS DATA site's own overlay on `http://127.0.0.1:47392/overlay/w/` (this
   computer only): rank card, session numbers (since the app started, or "start a new session"), a rank-change banner with
   your pop-up sound, a goal bar (next league, Ruby cut-off, or an RS goal) and a ticker through every mode. Build the link at
