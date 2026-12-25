@@ -446,6 +446,11 @@ fn running() -> bool {
     crate::system::game_pid().is_some()
 }
 
+/// Copies the content only: fs::copy would also copy the lock (read-only) to the backup.
+fn back_up(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    std::fs::read(from).and_then(|b| std::fs::write(to, b)).map_err(|e| format!("backup failed: {e}"))
+}
+
 /// Writes the settings file after a backup of the current one (the very first is kept forever, plus the
 /// last 10). Returns true when the game was running: then the file is locked until the game closes, so it
 /// can't overwrite the new values, which apply on its next start.
@@ -457,10 +462,14 @@ pub fn save(ini: &Ini) -> Result<bool, String> {
     if p.exists() {
         let first = dir.join("GameUserSettings-original.ini");
         if !first.exists() {
-            std::fs::copy(&p, &first).map_err(|e| format!("backup failed: {e}"))?;
+            back_up(&p, &first)?;
         }
-        let stamp = crate::watch::now_s();
-        std::fs::copy(&p, dir.join(format!("GameUserSettings-{stamp}.ini"))).map_err(|e| format!("backup failed: {e}"))?;
+        let named = |t| dir.join(format!("GameUserSettings-{t}.ini"));
+        let mut stamp = crate::watch::now_s();
+        while named(stamp).exists() {
+            stamp += 1; // two saves in one second: both can be undone
+        }
+        back_up(&p, &named(stamp))?;
         let mut old = backups();
         while old.len() > 10 {
             let _ = std::fs::remove_file(old.remove(0));
