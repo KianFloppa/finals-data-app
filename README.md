@@ -62,7 +62,8 @@ Written in Rust.
   cut-off. Says "estimate" until Embark announces the end date (the date comes from the site's seasons.json).
 - **Tray menu (1.3.0):** Server status, Ping test and Game settings open those pages, and "Pause pop-ups for 1 hour"
   turns pop-ups back on by itself (also after a restart).
-- **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on).
+- **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on, and whether the game settings
+  are as you saved them).
 - **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,

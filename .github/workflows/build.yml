@@ -1,9 +1,9 @@
-# Builds the Windows and Linux files the same way as release.sh, as a downloadable result. It publishes nothing. By hand, or on a "build/..." branch.
+# Builds the Windows and Linux files the same way as release.sh, as a downloadable result. It publishes nothing: the files go to the branch build-output (one commit, replaced each time). By hand, or on a "build/..." branch.
 name: build
 on:
   workflow_dispatch: {}
   push: {branches: ['build/**']}
-permissions: {contents: read}
+permissions: {contents: write}   # only for the branch build-output
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,5 +18,8 @@ jobs:
           export PATH="$PATH:$(ls -d /usr/lib/llvm-*/bin | tail -1)"
           OUT=out ./release.sh "test build"
           sha256sum out/*
-      - uses: actions/upload-artifact@v6
-        with: {name: finals-data, path: out/, retention-days: 7}
+      - run: |
+          cd out && git init -q -b build-output && git add -A
+          git -c user.name=build -c user.email=build@users.noreply.github.com commit -q -m "Build of ${GITHUB_SHA}"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)" push -q -f "https://github.com/${GITHUB_REPOSITORY}" build-output
+        env: {TOKEN: "${{ github.token }}"}

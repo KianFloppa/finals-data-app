@@ -605,6 +605,16 @@ pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String
     save(&ini)
 }
 
+/// One line for the "THE FINALS detected" pop-up: does the game start with the player's saved set? None: nothing saved.
+pub fn start_line() -> Option<String> {
+    let (cur, mine) = (Ini::load(&path())?, Ini::load(&mine_path())?);
+    Some(match diff(&cur, &mine).len() {
+        0 => "Game settings: just as you saved them".into(),
+        1 => "Game settings: 1 is not as you saved it".into(),
+        n => format!("Game settings: {n} are not as you saved them"),
+    })
+}
+
 const FLOPPAOS_AMD: &str = "/usr/bin/floppaos-amd";
 
 /// Linux with an AMD card: what the "FSR 4 on Linux" card needs. This app never changes Steam or Proton: on FloppaOS that is
@@ -740,10 +750,13 @@ mod tests {
         assert!(find("FSRMode").is_none());
         // the performance overlay under whatever name this game gives it, the upscaler kept as it is, all of it put back
         std::fs::write(&file, start.replace("Version=7", "PerfOverlayMode=Off\r\nResolutionScalingMethod=FSR9\r\nLastX=1\r\nVersion=7")).unwrap();
+        assert_eq!(start_line(), None);
         save_mine().unwrap();
+        assert_eq!(start_line().unwrap(), "Game settings: just as you saved them");
         save_values(&serde_json::from_value(json!({"@PerformanceOverlay": 0})).unwrap()).unwrap();
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("PerfOverlayMode=Detailed") && !t.contains('@'));
+        assert_eq!(start_line().unwrap(), "Game settings: 1 is not as you saved it");
         assert_eq!(state()["values"]["@PerformanceOverlay"], json!(0.0));
         assert_eq!(state()["others"], json!([]));
         lock(true).unwrap();
