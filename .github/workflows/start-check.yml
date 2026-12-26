@@ -32,7 +32,7 @@ jobs:
           printf '#include <netdb.h>\n#include <string.h>\n#define __USE_GNU\n#include <dlfcn.h>\nint getaddrinfo(const char*n,const char*s,const struct addrinfo*h,struct addrinfo**r){if(n&&!strcmp(n,"finals-data.app"))return -5;int(*f)(const char*,const char*,const struct addrinfo*,struct addrinfo**)=dlsym((void*)-1L,"getaddrinfo");return f(n,s,h,r);}\n' > no.c
           gcc -shared -fPIC -o no.so no.c -ldl
           LD_PRELOAD=$PWD/no.so timeout -k 3 25 dbus-run-session ./FinalsData > log3.txt 2>&1 & sleep 20; import -window root 3.png || true; sleep 8
-          [ ! -e $D/came-over ] && ls $D/webview/localstorage | grep -q thefinals-data.pages.dev && echo "blocked: stays on the old one" || { echo "blocked: WRONG"; ls -R $D | head -30; exit 1; }
+          [ ! -e $D/came-over ] && grep -rqs "thefinals-data.pages.dev" "$D/webview/WebKitCache" && echo "blocked: stays on the old one" || { echo "blocked: WRONG"; ls -R $D | head -30; exit 1; }
           touch $D/came-over
           find $D/webview -iname "*localstorage*" | head; find $D/webview -path "*torage*" -type f | head -30; grep -rlE "finals-data\.app" $D/webview | head -5
           test -e $D/came-over
