@@ -76,7 +76,7 @@ fn clean(name: &str) -> Result<String, String> {
     let n = n.trim().to_string();
     // Windows keeps a few names for itself
     let taken = ["con", "prn", "aux", "nul"].contains(&n.to_lowercase().as_str()) || n.len() == 4 && ["com", "lpt"].contains(&n[..3].to_lowercase().as_str());
-    if n.is_empty() || taken { Err("Give it a name, for example Light or Heavy.".into()) } else { Ok(n) }
+    if n.is_empty() || taken { Err("Give it a name, for example My keys.".into()) } else { Ok(n) }
 }
 
 struct Store {
