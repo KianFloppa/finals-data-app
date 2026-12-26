@@ -67,6 +67,9 @@ Written in Rust.
 - **Keybinds (1.8.0):** the Game settings tab lists the keys you changed in THE FINALS and saves them under names (Light, Heavy, ...),
   to switch between them or to get them back after a reset. The app only copies the game's whole key file
   (`EmbarkSaveGameClientKeyBindings.sav`), never single keys, only while the game is closed, with a backup and Undo.
+- **The app over the game (1.10.0):** Ctrl+Shift+F10 (or keys you choose) puts the whole app over THE FINALS, the same key, Esc or a click
+  on the game takes you back. **Ctrl+Shift+F11** opens 2D aim training there (https://thefinals-data.pages.dev/aim/) for the time in the queue. It is
+  a normal window of its own that has the mouse and keyboard while it is open, like after Alt+Tab; the game gets no input from it.
 - **Ctrl+Shift+F9** (or keys you choose) shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
@@ -127,13 +130,15 @@ Embark has the final word on what is fair.
 ## Why anti-cheat has nothing to detect
 
 The pop-up is a separate, see-through, always-on-top window. It never takes focus and every click goes through it.
+The app over the game (1.10.0) is a normal window that does take the focus, only when you press its key; closing it brings the window from
+before back to the front (`SetForegroundWindow`, what Alt+Tab does).
 
 | What cheats do | FINALS DATA for PC |
 |---|---|
 | Inject a DLL into the game | No |
 | Read or write game memory | No |
 | Hook DirectX, Vulkan or OpenGL | No |
-| Hook keyboard or mouse input (low-level hooks) | No. The rank hotkey (Ctrl+Shift+F9, or keys you choose) uses the normal `RegisterHotKey` API (XGrabKey on Linux) |
+| Hook keyboard or mouse input (low-level hooks) | No. The three hotkeys (Ctrl+Shift+F9, F10 and F11, or keys you choose) use the normal `RegisterHotKey` API (XGrabKey on Linux) |
 | Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
 | Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |

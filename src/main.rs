@@ -71,7 +71,9 @@ pub enum UserEvent {
     OverlayIdle(overlay::Kind),
     #[cfg(windows)]
     Tray(TrayIconEvent),
-    Hotkey,
+    Hotkey(u32),
+    /// the game has the focus again, while the app was over it
+    OverLeft,
     Show,
     Update(Option<update::UpdateInfo>, bool),
     /// Result of "Check for updates" (tray or settings page).
@@ -97,6 +99,26 @@ pub enum TrayAction {
     PauseHour,
     Update,
     Exit,
+}
+
+/// What a hotkey does
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Key {
+    Rank,
+    Over,
+    Aim,
+}
+
+/// The app over the game (1.10.0): a normal window without a frame, on top, made at the first press of its key. Hidden it does
+/// nothing, and it goes away with the game.
+struct Over {
+    w: MainWindow,
+    shown: bool,
+    /// the aim training fills the screen, the site leaves a bit of the game to see
+    aim: bool,
+    since: std::time::Instant,
+    /// the window that was in front before (Windows)
+    before: isize,
 }
 
 struct MainWindow {
@@ -144,6 +166,7 @@ struct App {
     shared: Arc<Mutex<Settings>>,
     ctx: WebContext,
     main: Option<MainWindow>,
+    over: Option<Over>,
     toast: Option<overlay::Overlay>,
     panel: Option<overlay::Overlay>,
     tray: Option<TrayParts>,
@@ -161,8 +184,8 @@ struct App {
     announce_later: bool,
     game_running: bool,
     hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
-    /// the rank hotkey that is registered now (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook)
-    hotkey_on: Option<global_hotkey::hotkey::HotKey>,
+    /// the hotkeys that are registered now (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook)
+    hotkeys_on: Vec<(Key, global_hotkey::hotkey::HotKey)>,
     /// what was tried last, so a taken key is not tried again and again
     hotkey_tried: String,
     /// Last automatic ping test for the server status page (ping.rs, "Help the server status page").
@@ -184,11 +207,12 @@ fn from_site(url: &str) -> bool {
     url == site || url.starts_with(&format!("{site}/")) || url.starts_with(&format!("{site}?")) || url.starts_with(&format!("{site}#"))
 }
 
-fn init_script() -> String {
+/// `over`: the page lies over the game and shows its way back
+fn init_script(over: bool) -> String {
     format!(
         r#"(function () {{
   if (location.hostname !== "{host}") return;
-  window.__FD_APP__ = {{ version: "{v}", os: "{os}" }};
+  window.__FD_APP__ = {{ version: "{v}", os: "{os}", over: {over} }};
   window.__fdSend = function (m) {{ try {{ window.ipc.postMessage(JSON.stringify(m)); }} catch (e) {{}} }};
   var mark = function () {{ if (document.documentElement) document.documentElement.classList.add("inApp"); }};
   mark(); document.addEventListener("DOMContentLoaded", mark);
@@ -237,22 +261,23 @@ impl App {
             }
             return;
         }
-        let window = match WindowBuilder::new()
+        let builder = WindowBuilder::new()
             .with_title(format!("FINALS DATA {} {}", if cfg!(target_os = "linux") { "Linux Edition" } else { "for PC" }, update::VERSION))
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0 * overlay::desktop_scale(), 860.0 * overlay::desktop_scale()))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
-            .with_theme(Some(tao::window::Theme::Dark))
-            .build(target)
-        {
-            Ok(w) => w,
-            Err(_) => return,
-        };
+            .with_theme(Some(tao::window::Theme::Dark));
+        self.main = self.site_window(target, builder, path, false);
+    }
+
+    /// A window with the site in it
+    fn site_window(&mut self, target: &EventLoopWindowTarget<UserEvent>, window: WindowBuilder, path: &str, over: bool) -> Option<MainWindow> {
+        let window = window.build(target).ok()?;
         let proxy = self.proxy.clone();
         let url = format!("{}{}", site(), if path.is_empty() { "/" } else { path });
         let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
             .with_url(url)
-            .with_initialization_script(init_script())
+            .with_initialization_script(init_script(over))
             .with_autoplay(true)
             .with_background_color((15, 15, 18, 255))
             .with_devtools(cfg!(debug_assertions))
@@ -284,23 +309,105 @@ impl App {
         let webview = {
             use tao::platform::unix::WindowExtUnix;
             use wry::WebViewBuilderExtUnix;
-            match window.default_vbox() {
-                Some(b) => builder.build_gtk(b),
-                None => return,
-            }
+            builder.build_gtk(window.default_vbox()?)
         };
-        if let Ok(webview) = webview {
-            self.main = Some(MainWindow { window, webview });
+        webview.ok().map(|webview| MainWindow { window, webview })
+    }
+
+    /// The key for the app over the game: puts it there, takes it away, or switches between the site and the aim training
+    fn over_key(&mut self, target: &EventLoopWindowTarget<UserEvent>, aim: bool) {
+        if self.over.as_ref().is_some_and(|o| o.shown && o.aim == aim) {
+            return self.over_hide();
+        }
+        if self.over.is_none() {
+            let b = WindowBuilder::new()
+                .with_title("FINALS DATA over the game")
+                .with_decorations(false)
+                .with_always_on_top(true)
+                .with_visible(false)
+                .with_window_icon(icon(64))
+                .with_theme(Some(tao::window::Theme::Dark));
+            #[cfg(windows)]
+            let b = {
+                use tao::platform::windows::WindowBuilderExtWindows;
+                b.with_skip_taskbar(true).with_undecorated_shadow(false)
+            };
+            #[cfg(target_os = "linux")]
+            let b = {
+                use tao::platform::unix::WindowBuilderExtUnix;
+                b.with_skip_taskbar(true)
+            };
+            let Some(w) = self.site_window(target, b, if aim { "/aim/" } else { "/" }, true) else {
+                log::log("the window over the game could not be made");
+                return;
+            };
+            self.over = Some(Over { w, shown: false, aim, since: std::time::Instant::now(), before: 0 });
+        } else if let Some(o) = &self.over
+            && o.aim != aim
+        {
+            let _ = o.w.webview.load_url(&format!("{}{}", site(), if aim { "/aim/" } else { "/" }));
+        }
+        let Some(o) = &mut self.over else { return };
+        if !o.shown {
+            o.before = system::window_in_front();
+        }
+        o.aim = aim;
+        let w = &o.w.window;
+        let here = if o.shown { w.current_monitor() } else { overlay::game_monitor(w) };
+        if let Some(m) = here.or_else(|| w.primary_monitor()).or_else(|| w.current_monitor()) {
+            let (p, s) = (m.position(), m.size());
+            let part = if aim { (1.0, 1.0) } else { (0.86, 0.9) };
+            let (fw, fh) = (s.width as f64 * part.0, s.height as f64 * part.1);
+            w.set_inner_size(tao::dpi::PhysicalSize::new(fw, fh));
+            w.set_outer_position(tao::dpi::PhysicalPosition::new(p.x as f64 + (s.width as f64 - fw) / 2.0, p.y as f64 + (s.height as f64 - fh) / 2.0));
+        }
+        system::to_front(w);
+        w.set_always_on_top(true);
+        let _ = o.w.webview.focus();
+        o.shown = true;
+        o.since = std::time::Instant::now();
+        log::log(if aim { "aim training over the game" } else { "app over the game" });
+        self.over_tell();
+        self.push_state();
+    }
+
+    /// Back to the game. The page is told first, so nothing in it goes on running.
+    fn over_hide(&mut self) {
+        let Some(o) = &mut self.over else { return };
+        if !o.shown {
+            return;
+        }
+        o.shown = false;
+        o.w.window.set_visible(false);
+        system::give_back(o.before);
+        self.over_tell();
+        if !self.game_running {
+            self.over = None; // nothing to come back to: free its memory
+        }
+    }
+
+    fn over_tell(&self) {
+        if let Some(o) = &self.over {
+            let _ = o.w.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.over && window.__fdApp.over({})", o.shown));
+        }
+    }
+
+    /// Runs this in every open window with the site
+    fn pages(&self, js: &str) {
+        for w in self.main.iter().chain(self.over.as_ref().map(|o| &o.w)) {
+            let _ = w.webview.evaluate_script(js);
         }
     }
 
     /// The "Game settings" tab as the file is now.
     fn push_game(&self, msg: &str, ok: bool) {
-        let Some(m) = &self.main else { return };
+        if self.main.is_none() && self.over.is_none() {
+            return;
+        }
         let mut st = game_settings::state();
         st["msg"] = json!(msg);
         st["ok"] = json!(ok);
-        let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.game && window.__fdApp.game({st})"));
+        self.pages(&format!("window.__fdApp && window.__fdApp.game && window.__fdApp.game({st})"));
     }
 
     fn close_main(&mut self) {
@@ -329,11 +436,8 @@ impl App {
     }
 
     fn push_state(&self) {
-        if let Some(m) = &self.main {
-            let _ = m.webview.evaluate_script(&format!(
-                "window.__fdApp && window.__fdApp.state && window.__fdApp.state({})",
-                self.state()
-            ));
+        if self.main.is_some() || self.over.is_some() {
+            self.pages(&format!("window.__fdApp && window.__fdApp.state && window.__fdApp.state({})", self.state()));
         }
     }
 
@@ -407,8 +511,11 @@ impl App {
     }
 
     fn sync_hotkey(&mut self) {
-        let want = if self.s.hotkey { self.s.hotkey_keys.clone() } else { String::new() };
-        if want == self.hotkey_tried {
+        let s = &self.s;
+        let want = [(Key::Rank, s.hotkey, &s.hotkey_keys, "rank"), (Key::Over, s.over, &s.over_keys, "app over the game"), (Key::Aim, s.aim, &s.aim_keys, "aim training")]
+            .into_iter().filter(|x| x.1).map(|x| (x.0, x.2.clone(), x.3)).collect::<Vec<_>>();
+        let tried = format!("{want:?}");
+        if tried == self.hotkey_tried {
             return;
         }
         if self.hotkeys.is_none() {
@@ -420,18 +527,18 @@ impl App {
                 }
             }
         }
-        if let Some(m) = &self.hotkeys {
-            if let Some(old) = self.hotkey_on.take() {
-                let _ = m.unregister(old);
-            }
-            self.hotkey_tried = want.clone();
-            if let Some(k) = settings::hotkey(&want) {
-                match m.register(k) {
-                    Ok(()) => self.hotkey_on = Some(k),
-                    Err(e) => {
-                        log::log(format!("hotkey {want}: {e}"));
-                        self.update_msg = format!("{want} is used by another program, so the rank hotkey is off. Pick other keys in the settings.");
-                    }
+        let Some(m) = &self.hotkeys else { return };
+        for (_, old) in self.hotkeys_on.drain(..) {
+            let _ = m.unregister(old);
+        }
+        self.hotkey_tried = tried;
+        for (key, keys, name) in want {
+            let Some(k) = settings::hotkey(&keys) else { continue };
+            match m.register(k) {
+                Ok(()) => self.hotkeys_on.push((key, k)),
+                Err(e) => {
+                    log::log(format!("hotkey {keys}: {e}"));
+                    self.update_msg = format!("{keys} is taken already, so the key for \"{name}\" is off. Pick other keys in the settings.");
                 }
             }
         }
@@ -666,6 +773,7 @@ impl App {
                 let _ = self.watch_tx.send(watch::Cmd::ShowRank);
             }
             "update" => self.install_update(target),
+            "overclose" => self.over_hide(),
             "open" => {
                 if let Some(u) = v["url"].as_str() {
                     system::open_link(u);
@@ -832,6 +940,7 @@ fn main() {
         shared,
         ctx: WebContext::new(Some(settings::data_dir().join("webview"))),
         main: None,
+        over: None,
         toast: None,
         panel: None,
         tray: None,
@@ -848,7 +957,7 @@ fn main() {
         game_running: false,
         last_share: None,
         hotkeys: None,
-        hotkey_on: None,
+        hotkeys_on: vec![],
         hotkey_tried: String::new(),
     };
 
@@ -871,7 +980,7 @@ fn main() {
                     let p = app.proxy.clone();
                     global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
                         if e.state == global_hotkey::HotKeyState::Pressed {
-                            let _ = p.send_event(UserEvent::Hotkey);
+                            let _ = p.send_event(UserEvent::Hotkey(e.id));
                         }
                     }));
                 }
@@ -913,7 +1022,25 @@ fn main() {
                     });
                 }
             }
+            // a click on the game next to it (or Alt+Tab): away with it. The first moment is only the windows changing places
+            Event::WindowEvent { event: WindowEvent::Focused(false), window_id, .. } => {
+                if app.over.as_ref().is_some_and(|o| o.shown && o.w.window.id() == window_id && o.since.elapsed() > Duration::from_millis(700)) {
+                    let p = app.proxy.clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..12 {   // the desktop says a moment later who has the focus now
+                            std::thread::sleep(Duration::from_millis(50));
+                            if system::game_has_focus() {
+                                let _ = p.send_event(UserEvent::OverLeft);
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
+                if app.over.as_ref().is_some_and(|o| o.w.window.id() == window_id) {
+                    app.over_hide();
+                }
                 if app.main.as_ref().is_some_and(|m| m.window.id() == window_id) {
                     if app.s.close_to_tray && app.tray.is_some() {
                         app.close_main();
@@ -926,9 +1053,7 @@ fn main() {
             Event::UserEvent(UserEvent::SiteIpc(m)) => app.on_site(target, &m),
             Event::UserEvent(UserEvent::Ping(r)) => {
                 app.pinging = false;
-                if let Some(m) = &app.main {
-                    let _ = m.webview.evaluate_script(&format!("window.__fdApp && window.__fdApp.ping && window.__fdApp.ping({r})"));
-                }
+                app.pages(&format!("window.__fdApp && window.__fdApp.ping && window.__fdApp.ping({r})"));
             }
             Event::UserEvent(UserEvent::OverlayIdle(kind)) => {
                 let o = if kind == overlay::Kind::Toast { &mut app.toast } else { &mut app.panel };
@@ -962,6 +1087,7 @@ fn main() {
                 app.status = st;
                 app.push_state();
                 if closed_now {
+                    app.over = None;
                     app.install_when_idle();
                 }
                 if closed_now && app.announce_later {
@@ -1049,10 +1175,20 @@ fn main() {
                     app.apply(s);
                 }
             }
-            Event::UserEvent(UserEvent::Hotkey) => {
-                log::log("rank hotkey");
-                let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
+            Event::UserEvent(UserEvent::OverLeft) => {
+                if app.over.as_ref().is_some_and(|o| !o.w.window.is_focused()) {
+                    app.over_hide();
+                }
             }
+            Event::UserEvent(UserEvent::Hotkey(id)) => match app.hotkeys_on.iter().find(|(_, k)| k.id() == id).map(|x| x.0) {
+                Some(Key::Rank) => {
+                    log::log("rank hotkey");
+                    let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
+                }
+                Some(Key::Over) => app.over_key(target, false),
+                Some(Key::Aim) => app.over_key(target, true),
+                None => {}
+            },
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Tray(e)) => {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {

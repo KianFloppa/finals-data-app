@@ -224,10 +224,20 @@ fn play_direct(_name: &str, _volume: u32) -> bool {
     false
 }
 
+/// The screen THE FINALS is on (with several screens, "main" is not always the one you play on). Linux only; Windows: None.
+pub fn game_monitor(window: &tao::window::Window) -> Option<tao::monitor::MonitorHandle> {
+    let (x, y, w, h) = crate::system::game_window()?;
+    let (cx, cy) = (x + w / 2, y + h / 2);
+    window.available_monitors().find(|m| {
+        let (p, s) = (m.position(), m.size());
+        cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+    })
+}
+
 impl Overlay {
     /// Where the window goes: (x, y, width, height) in screen pixels, plus the monitor's position, size and scale.
     fn frame(&self, s: &Settings) -> Option<([f64; 4], [f64; 4], f64)> {
-        let m = self.game_monitor().or_else(|| self.window.primary_monitor()).or_else(|| self.window.current_monitor())?;
+        let m = game_monitor(&self.window).or_else(|| self.window.primary_monitor()).or_else(|| self.window.current_monitor())?;
         let sf = m.scale_factor() * desktop_scale();
         let (lw, lh) = logical_size(self.kind, s);
         let (w, h) = ((lw * sf).round(), (lh * sf).round());
@@ -263,22 +273,6 @@ impl Overlay {
             }
         };
         Some(([x, y, w, h], [mx, my, mw, mh], sf))
-    }
-
-    /// Linux: the screen THE FINALS is on (with several screens, "main" is not always the one you play on).
-    #[cfg(target_os = "linux")]
-    fn game_monitor(&self) -> Option<tao::monitor::MonitorHandle> {
-        let (x, y, w, h) = crate::system::game_window()?;
-        let (cx, cy) = (x + w / 2, y + h / 2);
-        self.window.available_monitors().find(|m| {
-            let (p, s) = (m.position(), m.size());
-            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
-        })
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn game_monitor(&self) -> Option<tao::monitor::MonitorHandle> {
-        None
     }
 
     /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).

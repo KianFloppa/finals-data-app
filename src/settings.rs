@@ -65,6 +65,12 @@ pub struct Settings {
     pub hotkey: bool,
     /// 1.8.0: which keys, like "Ctrl+Shift+F9"
     pub hotkey_keys: String,
+    /// 1.10.0: this key puts the whole app over the game, and takes it away again
+    pub over: bool,
+    pub over_keys: String,
+    /// ... and this one the aim training
+    pub aim: bool,
+    pub aim_keys: String,
     /// Help the server status page (1.2.0): send region pings (no name, no ID, no IP stored) every 10 minutes while
     /// THE FINALS runs and after each ping test. Off until the player turns it on.
     pub share_ping: bool,
@@ -115,6 +121,10 @@ impl Default for Settings {
             stream: true,
             hotkey: true,
             hotkey_keys: "Ctrl+Shift+F9".into(),
+            over: true,
+            over_keys: "Ctrl+Shift+F10".into(),
+            aim: true,
+            aim_keys: "Ctrl+Shift+F11".into(),
             share_ping: false,
             server_warn: false,
             server_regions: vec![],
@@ -163,6 +173,12 @@ impl Settings {
         self.sound_down = pick(&self.sound_down, SOUNDS, &d.sound_down);
         if hotkey(&self.hotkey_keys).is_none() {
             self.hotkey_keys = d.hotkey_keys.clone();
+        }
+        if hotkey(&self.over_keys).is_none() {
+            self.over_keys = d.over_keys.clone();
+        }
+        if hotkey(&self.aim_keys).is_none() {
+            self.aim_keys = d.aim_keys.clone();
         }
         self.volume = self.volume.min(100);
         self.corner = pick(&self.corner, CORNERS, &d.corner);

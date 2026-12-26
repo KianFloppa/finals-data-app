@@ -70,6 +70,47 @@ mod imp {
         }
     }
 
+    /// The place of the window in front, when it is the game's (x, y, width, height in screen pixels). Asked before our own opens.
+    pub fn game_window() -> Option<(i32, i32, i32, i32)> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        if !game_has_focus() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(GetForegroundWindow(), &mut r).ok()? };
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+
+    pub fn game_has_focus() -> bool {
+        game_pid().is_some_and(game_in_front)
+    }
+
+    pub fn window_in_front() -> isize {
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    /// Shows the app's own window, in front. Allowed right after its hotkey; tao's own way would send a fake Alt key to get it.
+    pub fn to_front(w: &tao::window::Window) {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        w.set_visible(true);
+        unsafe {
+            let _ = SetForegroundWindow(HWND(w.hwnd() as *mut _));
+        }
+    }
+
+    /// The window from before is in front again, like after Alt+Tab
+    pub fn give_back(before: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+        let h = HWND(before as *mut _);
+        unsafe {
+            if before != 0 && IsWindow(Some(h)).as_bool() {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
     /// Is this key (a Windows virtual key code, mouse buttons included) held right now.
     pub fn key_down(vk: u16) -> bool {
         unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
@@ -187,6 +228,63 @@ mod imp {
         }
         best
     }
+
+    fn active_window() -> Option<u32> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::AtomEnum;
+        let (c, screen) = x11()?;
+        let root = c.setup().roots[*screen].root;
+        let active = c.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+        c.get_property(false, root, active, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next()
+    }
+
+    /// Whose window has the focus: the game's? (the desktop says which one is active)
+    pub fn game_has_focus() -> bool {
+        use x11rb::protocol::xproto::AtomEnum;
+        let look = || -> Option<bool> {
+            let class = x11()?.0.get_property(false, active_window()?, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok()?;
+            Some(String::from_utf8_lossy(&class.value).contains("steam_app_2073850"))
+        };
+        look().unwrap_or(false)
+    }
+
+    pub fn window_in_front() -> isize {
+        0
+    }
+
+    /// Shows the app's own window, in front. Desktops keep a window that opens "by itself" in the background, but this one was asked
+    /// for with a key: so the app asks for it the way a taskbar does (_NET_ACTIVE_WINDOW, source 2), until it has the focus.
+    pub fn to_front(w: &tao::window::Window) {
+        use gtk::prelude::{Cast as _, WidgetExt as _};
+        use tao::platform::unix::WindowExtUnix as _;
+        let g = w.gtk_window();
+        g.realize(); // before its first show it has no number yet
+        w.set_visible(true);
+        w.set_focus();
+        let Some(id) = g.window().and_then(|x| x.downcast::<gdkx11::X11Window>().ok()).map(|x| x.xid() as u32) else { return };
+        std::thread::spawn(move || {
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if active_window() == Some(id) || ask_front(id).is_none() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn ask_front(id: u32) -> Option<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ClientMessageEvent, EventMask};
+        let (c, screen) = x11()?;
+        let root = c.setup().roots[*screen].root;
+        let active = c.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+        let m = ClientMessageEvent::new(32, id, active, [2, 0, 0, 0, 0]);
+        c.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, m).ok()?;
+        c.flush().ok()
+    }
+
+    /// The desktop itself gives the focus back to the window from before
+    pub fn give_back(_before: isize) {}
 
     pub fn x11_conn() -> Option<&'static (RustConnection, usize)> {
         x11()
