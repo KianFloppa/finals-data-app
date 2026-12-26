@@ -386,7 +386,11 @@ impl App {
         if let Some(t) = &self.tray {
             t.set_paused(new.paused);
         }
+        let look = new.auto_update && !self.s.auto_update;
         self.s = new;
+        if look {
+            self.check_update_now();
+        }
         self.sync_hotkey();
         self.s.save();
         *self.shared.lock().unwrap() = self.s.clone();
@@ -476,7 +480,7 @@ impl App {
         if !u.notes.is_empty() {
             lines.push(u.notes.clone());
         }
-        lines.push("Installs by itself when the app window and the game are closed, or click Update in the tray menu".to_string());
+        lines.push(if self.s.auto_update { "Installs by itself when the app window and the game are closed, or click Update in the tray menu" } else { "Click Update in the tray menu or in the app's settings to install it" }.to_string());
         self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":format!("Version {} is ready", u.version),
             "lines":lines,"league":"","sound":""}));
     }
@@ -510,7 +514,7 @@ impl App {
     /// Installs a waiting update by itself when nobody is using the app: only in the tray and THE FINALS closed.
     fn install_when_idle(&mut self) {
         if let Some(u) = self.update.clone()
-            && self.main.is_none() && !self.game_running && system::game_pid().is_none()
+            && self.s.auto_update && self.main.is_none() && !self.game_running && system::game_pid().is_none()
                 && let Err(e) = update::install(&u, &self.args, true) {
                     self.update_msg = format!("The update did not work: {e}");
                 }
@@ -756,7 +760,7 @@ fn main() {
     update::cleanup_old();
     // updates first: a new version installs before any window opens (a second or two). Slow or no internet: the app
     // opens after a few seconds anyway and tries again in the background.
-    if !just_updated {
+    if !just_updated && Settings::load().auto_update {
         match update::check_within(Duration::from_secs(4)) {
             Ok(Some(info)) => {
                 if let Err(e) = update::install(&info, &args, start_hidden) {
@@ -795,14 +799,17 @@ fn main() {
     // updates: checked above before anything opened; again after 2 minutes (in case the internet was not up yet),
     // then every 30 minutes
     {
-        let p = proxy.clone();
+        let (p, sh) = (proxy.clone(), shared.clone());
         std::thread::Builder::new()
             .name("update".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_secs(120));
                 let mut first = true;
                 loop {
-                    if let Ok(u) = update::check() {
+                    // switched off: not even a look
+                    if sh.lock().is_ok_and(|s| s.auto_update)
+                        && let Ok(u) = update::check()
+                    {
                         let _ = p.send_event(UserEvent::Update(u, first));
                     }
                     first = false;
@@ -1004,12 +1011,18 @@ fn main() {
             Event::UserEvent(UserEvent::UpdateChecked(r)) => {
                 match r {
                     Ok(Some(info)) => {
-                        // the player asked: install right away
+                        // the player asked: install right away. Who updates by hand sees first what it is, and clicks once more
                         if let Some(t) = &app.tray {
                             t.set_update(format!("Update from {} to {}", update::VERSION, info.version));
                         }
                         app.update = Some(info);
-                        app.install_update(target); // returns only if it failed (it says why)
+                        if app.s.auto_update {
+                            app.install_update(target); // returns only if it failed (it says why)
+                        } else {
+                            app.update_msg.clear();
+                            app.push_state();
+                            app.announce_update(target);
+                        }
                     }
                     Ok(None) => {
                         if let Some(t) = &app.tray {

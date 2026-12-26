@@ -7,7 +7,7 @@ promotions, with a sound you pick. One OBS link puts the same pop-ups on stream 
 [FINALS DATA](https://thefinals-data.pages.dev) site itself, so leaderboards, weapons and your profile are in the same app.
 Written in Rust.
 
-**Download: https://thefinals-data.pages.dev/app/** (one file, no installer, it updates itself)
+**Download: https://thefinals-data.pages.dev/app/** (one file, no installer, updates by itself if you allow it)
 
 ## Features
 
@@ -94,7 +94,8 @@ Written in Rust.
 - **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and
   the settings show the Steam, PlayStation and Xbox names and club Embark lists for it, so a wrong pick is easy to spot.
   The app and the site's "Me" profile always hold the same player.
-- **Self-update:** checked against a SHA-256 before anything is replaced. Since 1.0.12 the app checks the moment it
+- **Self-update:** asked for at the first start (since 1.8.1). With No the app never looks for updates; Check for updates in the settings shows
+  what is new, and a second click installs it. Checked against a SHA-256 before anything is replaced. Since 1.0.12 the app checks the moment it
   starts and installs before any window opens (a second or two; slow internet: it opens after 4 s anyway). Later
   updates install by themselves when only the tray is left and THE FINALS is closed; Update or Check for updates in the
   tray menu installs at once, also while the game runs (the game is a separate program and never notices).

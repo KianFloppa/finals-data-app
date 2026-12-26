@@ -49,6 +49,12 @@ pub struct Settings {
     pub paused: bool,
     /// Boards without pop-ups, by their name ("Team Deathmatch", "Ranked"...), so it lasts across seasons.
     pub muted: Vec<String>,
+    /// Look for updates and install them without being asked. Off until the player answered the question at the first
+    /// start. Settings from before 1.8.1 don't have these two: there it has always been on, and nobody is asked again.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+    #[serde(default = "yes")]
+    pub update_asked: bool,
     /// Pop-up when an app update is ready, and one after it installed.
     pub notify_update: bool,
     /// Pop-up as soon as THE FINALS is detected.
@@ -102,6 +108,8 @@ impl Default for Settings {
             close_to_tray: true,
             paused: false,
             muted: vec![],
+            auto_update: false,
+            update_asked: false,
             notify_update: true,
             detect_toast: true,
             stream: true,
@@ -130,6 +138,10 @@ pub fn hotkey(keys: &str) -> Option<global_hotkey::hotkey::HotKey> {
     let alone = last.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()) || ["INSERT", "PAUSE", "SCROLLLOCK"].contains(&last.as_str());
     let held = keys.split('+').map(|p| p.trim().to_ascii_uppercase()).any(|p| ["CTRL", "ALT"].contains(&p.as_str()));
     (alone || held).then_some(k)
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn pick(v: &str, allowed: &[&str], default: &str) -> String {
@@ -233,7 +245,7 @@ pub fn reset(cur: &Settings, keys: Option<&[String]>) -> Settings {
     let b = serde_json::to_value(&d).unwrap_or_default();
     if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object()) {
         for (k, v) in b {
-            if k == "player" {
+            if ["player", "auto_update", "update_asked"].contains(&k.as_str()) {
                 continue;
             }
             if keys.is_none_or(|ks| ks.iter().any(|x| x == k)) {
@@ -314,5 +326,17 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"player":"A#1","future":1}"#).unwrap();
         assert_eq!(s.player, "A#1");
         assert!(s.overlay);
+    }
+
+    #[test]
+    fn updates_only_after_a_yes() {
+        let new = Settings::default();
+        assert!(!new.auto_update && !new.update_asked);
+        let old: Settings = serde_json::from_str(r#"{"player":"A#1"}"#).unwrap();
+        assert!(old.auto_update && old.update_asked, "who had it before keeps it");
+        let no = Settings { update_asked: true, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&no).unwrap()).unwrap();
+        assert!(!back.auto_update && back.update_asked);
+        assert!(reset(&no, None).update_asked && !reset(&no, None).auto_update && reset(&old, None).auto_update);
     }
 }
