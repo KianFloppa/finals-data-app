@@ -1,25 +1,37 @@
-# Builds the Windows and Linux files the same way as release.sh, as a downloadable result. It publishes nothing: the files go to the branch build-output (one commit, replaced each time). By hand, or on a "build/..." branch.
-name: build
+# Builds the app for Windows and Linux (the same as release.sh, for when Microsoft's files can't be loaded where Claude works).
+# Manual only. The files go to the pre-release "check"; FROM=... ./release.sh takes them from there after the start check.
+name: Build
 on:
-  workflow_dispatch: {}
-  push: {branches: ['build/**']}
-permissions: {contents: write}   # only for the branch build-output
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, out: target/x86_64-pc-windows-msvc/release/FinalsData.exe, name: FinalsData.exe }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, out: target/x86_64-unknown-linux-gnu/release/FinalsData, name: FinalsData-linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v6
-      - run: |
-          sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev clang lld llvm
-          rustup update stable && rustup default stable && rustup target add x86_64-pc-windows-msvc
-          pip install ziglang --break-system-packages
-          cargo install --locked cargo-xwin cargo-zigbuild
-          export PATH="$PATH:$(ls -d /usr/lib/llvm-*/bin | tail -1)"
-          OUT=out ./release.sh "test build"
-          sha256sum out/*
-      - run: |
-          cd out && git init -q -b build-output && git add -A
-          git -c user.name=build -c user.email=build@users.noreply.github.com commit -q -m "Build of ${GITHUB_SHA}"
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)" push -q -f "https://github.com/${GITHUB_REPOSITORY}" build-output
-        env: {TOKEN: "${{ github.token }}"}
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add ${{ matrix.target }}
+      - if: runner.os == 'Windows'
+        run: cargo build --release --target ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev >/dev/null
+          pip install --break-system-packages -q ziglang cargo-zigbuild
+          cargo test --release --quiet
+          cargo zigbuild --release --target ${{ matrix.target }}.2.35
+      - name: Put it into the pre-release "check"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "${{ matrix.out }}" "${{ matrix.name }}"
+          gh release view check >/dev/null 2>&1 || gh release create check --prerelease --title "Test files" --notes "Not a release. Get the app from https://finals-data.app/app/" || true
+          gh release upload check "${{ matrix.name }}" --clobber

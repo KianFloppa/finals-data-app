@@ -1,4 +1,4 @@
-//! Self-update from thefinals-data.pages.dev/app/ (the site's own folder on Cloudflare Pages), the same
+//! Self-update from finals-data.app/app/ (the site's own folder on Cloudflare Pages), the same
 //! system as the other KianFloppa apps: version.json names the file and its SHA-256, the download is
 //! checked against it before anything is replaced, the running program is renamed (Windows allows that),
 //! the new one takes its place and starts, and the old copy is deleted on the next start.
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BASE_LIVE: &str = "https://thefinals-data.pages.dev/app";
+pub const BASE_LIVE: &str = "https://finals-data.app/app";
 
 /// Where updates come from. Test builds (debug) can use FD_UPDATE=http://127.0.0.1:8765/app.
 fn base() -> String {

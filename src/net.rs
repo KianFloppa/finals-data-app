@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!("FINALS-DATA-App/", env!("CARGO_PKG_VERSION"), " (+https://thefinals-data.pages.dev/app/)");
+pub const USER_AGENT: &str = concat!("FINALS-DATA-App/", env!("CARGO_PKG_VERSION"), " (+https://finals-data.app/app/)");
 
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();

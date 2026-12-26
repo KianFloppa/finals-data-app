@@ -4,10 +4,10 @@ A free app for **Windows and Linux** that puts ranks right over THE FINALS. Hold
 shows where everyone in your lobby ranks, in the mode you play or their best other mode (lobby ranks, off by default).
 A few minutes after each match a pop-up shows your own new rank, how many places you moved, your score change and
 promotions, with a sound you pick. One OBS link puts the same pop-ups on stream at the same second. The app window is the
-[FINALS DATA](https://thefinals-data.pages.dev) site itself, so leaderboards, weapons and your profile are in the same app.
+[FINALS DATA](https://finals-data.app) site itself, so leaderboards, weapons and your profile are in the same app.
 Written in Rust.
 
-**Download: https://thefinals-data.pages.dev/app/** (one file, no installer, updates by itself if you allow it)
+**Download: https://finals-data.app/app/** (one file, no installer, updates by itself if you allow it)
 
 ## Features
 
@@ -31,7 +31,7 @@ Written in Rust.
 - **Stream overlay for OBS:** the app serves the FINALS DATA site's own overlay on `http://127.0.0.1:47392/overlay/w/` (this
   computer only): rank card, session numbers (since the app started, or "start a new session"), a rank-change banner with
   your pop-up sound, a goal bar (next league, Ruby cut-off, or an RS goal) and a ticker through every mode. Build the link at
-  https://thefinals-data.pages.dev/overlay/ (the page works without the app too, then it reads the public API every 2 min).
+  https://finals-data.app/overlay/ (the page works without the app too, then it reads the public API every 2 min).
 - **Your pop-ups on stream (1.0.8):** OBS Game Capture only records the game, never the pop-up window. The Browser Source
   `http://127.0.0.1:47392/popups` (as big as the OBS canvas, above the game) shows exactly the same pop-ups: the app
   pushes each one through `/events` (server-sent events) the moment it shows it on screen, and the page draws it with the
@@ -52,7 +52,7 @@ Written in Rust.
   so it can change without an update; a copy is built in. Probe format and first list: FinalsPing (MIT, see License).
 - **Help the server status page (1.2.0, off by default):** once switched on, the app runs the same ping test every 10
   minutes while THE FINALS runs (and after each test you start) and sends per region the ping, lost tries and which
-  endpoints answered, plus the app version, to the public status page (https://thefinals-data.pages.dev/servers/). No
+  endpoints answered, plus the app version, to the public status page (https://finals-data.app/servers/). No
   name, no Embark ID; the service keeps only the country Cloudflare sees, never the IP. The endpoint list now comes from
   the status service first (`/v1/ping/servers`), so endpoints other players found answering are tried first.
 - **Server warnings (1.3.0, off by default):** pick the regions you play on (app settings, Warnings). While THE FINALS
@@ -68,7 +68,7 @@ Written in Rust.
   to switch between them or to get them back after a reset. The app only copies the game's whole key file
   (`EmbarkSaveGameClientKeyBindings.sav`), never single keys, only while the game is closed, with a backup and Undo.
 - **The app over the game (1.10.0):** Ctrl+Shift+F10 (or keys you choose) puts the whole app over THE FINALS, the same key, Esc or a click
-  on the game takes you back. **Ctrl+Shift+F11** opens 2D aim training there (https://thefinals-data.pages.dev/aim/) for the time in the queue. It is
+  on the game takes you back. **Ctrl+Shift+F11** opens 2D aim training there (https://finals-data.app/aim/) for the time in the queue. It is
   a normal window of its own that has the mouse and keyboard while it is open, like after Alt+Tab; the game gets no input from it.
 - **Ctrl+Shift+F9** (or keys you choose) shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
@@ -209,7 +209,7 @@ cargo test
 | `src/ping.rs`, `assets/ping-servers.json` | ping test: region ping over the game's QLKN packet (UDP 7600), `--ping-test` prints it without a window |
 | `src/settings.rs` | settings: Windows `%APPDATA%\FINALS DATA\settings.json`, Linux `~/.config/finals-data/settings.json` |
 
-Messages from the site are only accepted from pages on `https://thefinals-data.pages.dev`, and every setting is checked and
+Messages from the site are only accepted from pages on `https://finals-data.app`, and every setting is checked and
 clamped. Links to other sites open in your normal browser.
 
 ## License

@@ -1,6 +1,6 @@
 //! FINALS DATA for PC (Windows and Linux).
 //!
-//! The main window IS the website (https://thefinals-data.pages.dev): nothing is rebuilt, every site
+//! The main window IS the website (https://finals-data.app): nothing is rebuilt, every site
 //! update shows up in the app at once. App-only parts (the overlay settings on /app/) are written in the
 //! site's own code and only appear when the site runs inside the app (window.__FD_APP__).
 //!
@@ -44,7 +44,24 @@ use tao::window::{Icon, Window, WindowBuilder};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-pub const SITE_LIVE: &str = "https://thefinals-data.pages.dev";
+pub const SITE_LIVE: &str = "https://finals-data.app";
+/// Where the site lived until 1.10.0. The web view keeps profile, favorites and playlists for each address, so the first start of
+/// 1.11.0 opens the old one: its page (move.js) hands them over and goes on to the new one. After that it is never opened again.
+const SITE_OLD: &str = "https://thefinals-data.pages.dev";
+
+fn moved_file() -> std::path::PathBuf {
+    settings::data_dir().join("moved")
+}
+
+/// The address to open first
+fn first_site() -> String {
+    let s = site();
+    if s == SITE_LIVE && !moved_file().exists() { SITE_OLD.to_string() } else { s }
+}
+
+fn under(url: &str, site: &str) -> bool {
+    url.strip_prefix(site).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
 
 /// The site the app shows. Test builds (debug) can point at a local copy with FD_SITE=http://127.0.0.1:8000.
 pub(crate) fn site() -> String {
@@ -203,23 +220,23 @@ fn os() -> &'static str {
 
 /// Only the site itself may talk to the app.
 fn from_site(url: &str) -> bool {
-    let site = site();
-    url == site || url.starts_with(&format!("{site}/")) || url.starts_with(&format!("{site}?")) || url.starts_with(&format!("{site}#"))
+    under(url, &site()) || under(url, SITE_OLD)
 }
 
 /// `over`: the page lies over the game and shows its way back
 fn init_script(over: bool) -> String {
     format!(
         r#"(function () {{
-  if (location.hostname !== "{host}") return;
-  window.__FD_APP__ = {{ version: "{v}", os: "{os}", over: {over} }};
+  if (location.hostname !== "{host}" && location.origin !== "{old}") return;
+  window.__FD_APP__ = {{ version: "{v}", os: "{os}", over: {over}, moves: true }};
   window.__fdSend = function (m) {{ try {{ window.ipc.postMessage(JSON.stringify(m)); }} catch (e) {{}} }};
   var mark = function () {{ if (document.documentElement) document.documentElement.classList.add("inApp"); }};
   mark(); document.addEventListener("DOMContentLoaded", mark);
 }})();"#,
         v = update::VERSION,
         os = os(),
-        host = site_host()
+        host = site_host(),
+        old = SITE_OLD
     )
 }
 
@@ -274,7 +291,7 @@ impl App {
     fn site_window(&mut self, target: &EventLoopWindowTarget<UserEvent>, window: WindowBuilder, path: &str, over: bool) -> Option<MainWindow> {
         let window = window.build(target).ok()?;
         let proxy = self.proxy.clone();
-        let url = format!("{}{}", site(), if path.is_empty() { "/" } else { path });
+        let url = format!("{}{}", first_site(), if path.is_empty() { "/" } else { path });
         let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
             .with_url(url)
             .with_initialization_script(init_script(over))
@@ -282,6 +299,9 @@ impl App {
             .with_background_color((15, 15, 18, 255))
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(|url| {
+                if under(&url, SITE_LIVE) && !moved_file().exists() {
+                    let _ = std::fs::write(moved_file(), "");
+                }
                 if from_site(&url) || url.starts_with("about:") || url.starts_with("blob:") || url.starts_with("data:")
                     || url.starts_with("https://www.youtube-nocookie.com/")
                 {
@@ -883,6 +903,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     system::menu_entry();
 
+    // a new PC has nothing to bring over
+    if !settings::data_dir().join("webview").exists() {
+        let _ = std::fs::create_dir_all(settings::data_dir());
+        let _ = std::fs::write(moved_file(), "");
+    }
     let s = Settings::load();
     let shared = Arc::new(Mutex::new(s.clone()));
     let cache: watch::RankedCache = Arc::new(Mutex::new(None));
@@ -1289,4 +1314,19 @@ fn make_tray(paused: bool, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) -
         }))?
     };
     Some(TrayParts { icon, state })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_own_pages() {
+        for ok in ["https://finals-data.app", "https://finals-data.app/", "https://finals-data.app/me/?a=1", "https://finals-data.app#x", "https://thefinals-data.pages.dev/"] {
+            assert!(from_site(ok), "{ok}");
+        }
+        for no in ["https://finals-data.app.evil.com/", "https://finals-data.apps/", "http://finals-data.app/", "https://finals-data.app@evil.com/", "https://x.finals-data.app/", "https://evil.com/https://finals-data.app/"] {
+            assert!(!from_site(no), "{no}");
+        }
+    }
 }

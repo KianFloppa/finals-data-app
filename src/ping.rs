@@ -12,7 +12,7 @@
 //! 1.2.0: the list comes first from the server status service (`/v1/ping/servers`, endpoints other players' apps found
 //! answering in the last day first). With "Help the server status page" on, `report` sends the result there: per region
 //! the ping, the lost tries and which endpoints answered. No name, no Embark ID; the service keeps only the country
-//! Cloudflare sees, never the IP address (https://thefinals-data.pages.dev/privacy/).
+//! Cloudflare sees, never the IP address (https://finals-data.app/privacy/).
 
 use serde::Deserialize;
 use serde_json::{Value, json};

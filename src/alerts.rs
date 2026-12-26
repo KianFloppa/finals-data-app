@@ -1,7 +1,7 @@
 //! 1.3.0: server warnings and season end reminders.
 //!
 //! Server warnings (off by default): while THE FINALS runs, the app reads the public server status page's numbers
-//! (FINALS DATA's `/v1/ping/status`, the same numbers https://thefinals-data.pages.dev/servers/ shows) every 5 minutes
+//! (FINALS DATA's `/v1/ping/status`, the same numbers https://finals-data.app/servers/ shows) every 5 minutes
 //! and shows a pop-up when a region the player picked turns "failing", and one when it is fine again.
 //! Season reminders (on by default): a pop-up 7 days and 1 day before the season ends, with where the player stands.
 //! The end date comes from the site's seasons.json; until Embark confirms it, the pop-up says it is an estimate.

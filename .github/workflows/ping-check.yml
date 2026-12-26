@@ -15,8 +15,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-0 libayatana-appindicator3-1 >/dev/null
       - name: Download the released Linux app and check its hash
         run: |
-          curl -sSfL -o version.json https://thefinals-data.pages.dev/app/version.json
-          curl -sSfL -o FinalsData https://thefinals-data.pages.dev/app/FinalsData-linux-x86_64
+          curl -sSfL -o version.json https://finals-data.app/app/version.json
+          curl -sSfL -o FinalsData https://finals-data.app/app/FinalsData-linux-x86_64
           python3 -c "import json,hashlib;v=json.load(open('version.json'));h=hashlib.sha256(open('FinalsData','rb').read()).hexdigest();print('version',v['version']);assert h==v['linux']['sha256'],'hash mismatch'"
           chmod +x FinalsData
       - name: Ping every region
@@ -26,7 +26,7 @@ jobs:
       - name: Every endpoint in the site's list, one by one (which ones still answer)
         if: always()
         run: |
-          curl -sSfL -o list.json https://thefinals-data.pages.dev/data/ping-servers.json
+          curl -sSfL -o list.json https://finals-data.app/data/ping-servers.json
           python3 - <<'PY'
           import json, os, socket, time
           Q, R = b"QLKN\x00\x00\x00\x09", b"QLKN\x00\x01\x00\x19"

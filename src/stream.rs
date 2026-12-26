@@ -3,7 +3,7 @@
 //! - `/state.json`: what the overlay shows (rank, session numbers, the last rank change), from the rank watcher.
 //! - `/overlay/...`, `/fonts/...`, `/img/leagues/...`: the overlay page itself; `/data/board-stats.json`: every
 //!   board's cut-offs for the goal bar (1.0.18). It is the FINALS DATA site's own
-//!   overlay (site/overlay/w/), fetched from thefinals-data.pages.dev and kept in memory and on disk, so the app
+//!   overlay (site/overlay/w/), fetched from finals-data.app and kept in memory and on disk, so the app
 //!   reuses the site's code and keeps working offline. On 127.0.0.1 the page reads /state.json instead of the API.
 //!
 //! - `/popups`: the in-game pop-ups for OBS (1.0.8). The same page as the pop-up window over the game, plus a small
