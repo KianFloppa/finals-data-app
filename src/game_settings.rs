@@ -235,7 +235,7 @@ fn newest(all: &[PathBuf]) -> Option<PathBuf> {
     all.iter().filter_map(|p| Some((std::fs::metadata(p).ok()?.modified().ok()?, p))).max_by_key(|(t, _)| *t).map(|(_, p)| p.clone())
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     crate::settings::config_dir().join("game-settings")
 }
 
@@ -442,7 +442,7 @@ pub fn guard() -> bool {
     changed
 }
 
-fn running() -> bool {
+pub(crate) fn running() -> bool {
     crate::system::game_pid().is_some()
 }
 
@@ -572,6 +572,7 @@ pub fn state() -> Value {
         "backups": backups().len(),
         "others": ini.as_ref().map(others).unwrap_or_default(),
         "linux": linux(),
+        "keybinds": crate::keybinds::state(),
     })
 }
 

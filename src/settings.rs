@@ -57,6 +57,8 @@ pub struct Settings {
     pub stream: bool,
     /// Ctrl+Shift+F9 shows your rank as a pop-up, also in game (a normal system hotkey, no keyboard hook).
     pub hotkey: bool,
+    /// 1.8.0: which keys, like "Ctrl+Shift+F9"
+    pub hotkey_keys: String,
     /// Help the server status page (1.2.0): send region pings (no name, no ID, no IP stored) every 10 minutes while
     /// THE FINALS runs and after each ping test. Off until the player turns it on.
     pub share_ping: bool,
@@ -104,6 +106,7 @@ impl Default for Settings {
             detect_toast: true,
             stream: true,
             hotkey: true,
+            hotkey_keys: "Ctrl+Shift+F9".into(),
             share_ping: false,
             server_warn: false,
             server_regions: vec![],
@@ -119,6 +122,15 @@ pub const PANEL_POS: &[&str] = &["bottom-left", "top-left", "left", "bottom-righ
 
 pub const SOUNDS: &[&str] = &["rhea", "carme", "tethys", "europa", "ariel", "ceres", "titan", "iapetus", "salacia", "custom", "none"];
 pub const CORNERS: &[&str] = &["top-right", "top-left", "top-center", "bottom-right", "bottom-left"];
+
+/// The rank hotkey. A plain letter or number is refused: it would never reach the game or a chat again.
+pub fn hotkey(keys: &str) -> Option<global_hotkey::hotkey::HotKey> {
+    let k: global_hotkey::hotkey::HotKey = keys.parse().ok()?;
+    let last = keys.rsplit('+').next().unwrap_or("").trim().to_ascii_uppercase();
+    let alone = last.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()) || ["INSERT", "PAUSE", "SCROLLLOCK"].contains(&last.as_str());
+    let held = keys.split('+').map(|p| p.trim().to_ascii_uppercase()).any(|p| ["CTRL", "ALT"].contains(&p.as_str()));
+    (alone || held).then_some(k)
+}
 
 fn pick(v: &str, allowed: &[&str], default: &str) -> String {
     if allowed.contains(&v) { v.to_string() } else { default.to_string() }
@@ -137,6 +149,9 @@ impl Settings {
         };
         self.sound_up = pick(&self.sound_up, SOUNDS, &d.sound_up);
         self.sound_down = pick(&self.sound_down, SOUNDS, &d.sound_down);
+        if hotkey(&self.hotkey_keys).is_none() {
+            self.hotkey_keys = d.hotkey_keys.clone();
+        }
         self.volume = self.volume.min(100);
         self.corner = pick(&self.corner, CORNERS, &d.corner);
         self.scale = self.scale.clamp(60, 200);

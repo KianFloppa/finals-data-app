@@ -13,6 +13,7 @@
 mod alerts;
 mod embark;
 mod game_settings;
+mod keybinds;
 mod log;
 mod net;
 mod overlay;
@@ -159,15 +160,12 @@ struct App {
     announce_later: bool,
     game_running: bool,
     hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
-    hotkey_on: bool,
+    /// the rank hotkey that is registered now (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook)
+    hotkey_on: Option<global_hotkey::hotkey::HotKey>,
+    /// what was tried last, so a taken key is not tried again and again
+    hotkey_tried: String,
     /// Last automatic ping test for the server status page (ping.rs, "Help the server status page").
     last_share: Option<std::time::Instant>,
-}
-
-/// Ctrl+Shift+F9: show my rank (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook).
-fn rank_hotkey() -> global_hotkey::hotkey::HotKey {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-    HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F9)
 }
 
 fn icon(size: u32) -> Option<Icon> {
@@ -404,8 +402,8 @@ impl App {
     }
 
     fn sync_hotkey(&mut self) {
-        let want = self.s.hotkey;
-        if want == self.hotkey_on {
+        let want = if self.s.hotkey { self.s.hotkey_keys.clone() } else { String::new() };
+        if want == self.hotkey_tried {
             return;
         }
         if self.hotkeys.is_none() {
@@ -418,12 +416,17 @@ impl App {
             }
         }
         if let Some(m) = &self.hotkeys {
-            let r = if want { m.register(rank_hotkey()) } else { m.unregister(rank_hotkey()) };
-            match r {
-                Ok(()) => self.hotkey_on = want,
-                Err(e) => {
-                    log::log(format!("hotkey Ctrl+Shift+F9: {e}"));
-                    self.update_msg = "Ctrl+Shift+F9 is used by another program, so the rank hotkey is off.".into();
+            if let Some(old) = self.hotkey_on.take() {
+                let _ = m.unregister(old);
+            }
+            self.hotkey_tried = want.clone();
+            if let Some(k) = settings::hotkey(&want) {
+                match m.register(k) {
+                    Ok(()) => self.hotkey_on = Some(k),
+                    Err(e) => {
+                        log::log(format!("hotkey {want}: {e}"));
+                        self.update_msg = format!("{want} is used by another program, so the rank hotkey is off. Pick other keys in the settings.");
+                    }
                 }
             }
         }
@@ -582,6 +585,12 @@ impl App {
             "game" => {
                 // the "Game settings" tab: THE FINALS' own menu settings file
                 let op = v["op"].as_str().unwrap_or("get");
+                if op.starts_with("keys_") {
+                    let r = keybinds::act(op, v["name"].as_str().unwrap_or(""), game_settings::running());
+                    let ok = r.is_ok();
+                    self.push_game(&r.unwrap_or_else(|e| e), ok);
+                    return;
+                }
                 let result: Result<Option<bool>, String> = match op {
                     "save" => v["values"].as_object().ok_or("nothing to save".to_string()).and_then(game_settings::save_values).map(Some),
                     "lock" => game_settings::lock(v["on"].as_bool().unwrap_or(false)).map(|_| None),
@@ -831,7 +840,8 @@ fn main() {
         game_running: false,
         last_share: None,
         hotkeys: None,
-        hotkey_on: false,
+        hotkey_on: None,
+        hotkey_tried: String::new(),
     };
 
     event_loop.run(move |event, target, cf| {
@@ -1026,7 +1036,7 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Hotkey) => {
-                log::log("hotkey Ctrl+Shift+F9");
+                log::log("rank hotkey");
                 let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
             }
             #[cfg(windows)]

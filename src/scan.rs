@@ -327,33 +327,7 @@ pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
 /// file only lists keys the player changed; nothing there means the default, Tab. Read like any file on the disk:
 /// the game itself is never touched.
 pub fn scoreboard_binding(data: &[u8]) -> Option<String> {
-    // the file is a list of length-prefixed names: ... ActionName, NameProperty, <action> ... KeyName, NameProperty, <key>
-    let mut words: Vec<String> = vec![];
-    let mut i = 0;
-    while i + 4 < data.len() {
-        let n = i32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-        if (2..=80).contains(&n) && i + 4 + n as usize <= data.len() && data[i + 3 + n as usize] == 0 {
-            let w = &data[i + 4..i + 3 + n as usize];
-            if w.iter().all(|c| (32..127).contains(c)) {
-                words.push(String::from_utf8_lossy(w).to_string());
-                i += 4 + n as usize;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let mut action: Option<&str> = None;
-    for (k, w) in words.iter().enumerate() {
-        if w == "ActionName" {
-            action = words.get(k + 2).map(|s| s.as_str());
-        }
-        if w == "KeyName" && action.is_some_and(|a| a.to_ascii_lowercase().contains("scoreboard")) {
-            if let Some(key) = words.get(k + 2).filter(|k| *k != "None") {
-                return Some(key.clone());
-            }
-        }
-    }
-    None
+    crate::keybinds::changed(data).into_iter().find(|(a, k)| a.to_ascii_lowercase().contains("scoreboard") && k != "None").map(|(_, k)| k)
 }
 
 /// Unreal's key names to Windows virtual key codes (keyboard and mouse buttons).

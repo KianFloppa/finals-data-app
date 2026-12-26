@@ -64,7 +64,10 @@ Written in Rust.
   turns pop-ups back on by itself (also after a restart).
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on, and whether the game settings
   are as you saved them).
-- **Ctrl+Shift+F9** shows your rank as a pop-up anywhere, also in game (can be switched off).
+- **Keybinds (1.8.0):** the Game settings tab lists the keys you changed in THE FINALS and saves them under names (Light, Heavy, ...),
+  to switch between them or to get them back after a reset. The app only copies the game's whole key file
+  (`EmbarkSaveGameClientKeyBindings.sav`), never single keys, only while the game is closed, with a backup and Undo.
+- **Ctrl+Shift+F9** (or keys you choose) shows your rank as a pop-up anywhere, also in game (can be switched off).
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
   restore it on the site, in another browser or in the app. No account.
@@ -129,10 +132,11 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Inject a DLL into the game | No |
 | Read or write game memory | No |
 | Hook DirectX, Vulkan or OpenGL | No |
-| Hook keyboard or mouse input (low-level hooks) | No. The rank hotkey (Ctrl+Shift+F9) uses the normal `RegisterHotKey` API (XGrabKey on Linux) |
+| Hook keyboard or mouse input (low-level hooks) | No. The rank hotkey (Ctrl+Shift+F9, or keys you choose) uses the normal `RegisterHotKey` API (XGrabKey on Linux) |
 | Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
 | Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |
+| Change game files | Only the player's own settings, when a button is pressed: `GameUserSettings.ini` (the game's menu settings) and, while the game is closed, a whole copy of the key file the game itself wrote. Never a file of the installed game |
 | Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button or, with "Help the server status page" switched on, every 10 minutes while the game runs. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
@@ -191,6 +195,7 @@ cargo test
 | `src/update.rs` | self-update (at start before any window, then every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
 | `src/stream.rs` | stream overlay server on 127.0.0.1:47392: `/state.json`, `/popups` + `/events` (pop-ups pushed to OBS), the site's overlay files and board cut-offs (cached), your sounds |
+| `src/keybinds.rs` | the game's changed keys: list, named copies, switch, undo |
 | `src/signals.rs` | match signals while the game runs (long-lived UDP ports of the game, save file writes), written to the log |
 | `assets/popups-bridge.js` | the part of `/popups` that receives the pushed pop-ups and draws them at the screen's size |
 | `src/game_settings.rs` | Game settings tab: GameUserSettings.ini editor, backups, lock, my settings (from Floppa Boost) |
