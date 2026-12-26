@@ -1,7 +1,7 @@
 //! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held on the match
 //! scoreboard (1.0.11: only when the picture shows a real scoreboard, never in the menus),
 //! it takes ONE picture of the middle of the screen (a new one at most every 4 seconds), reads the text in it
-//! (Windows' own text recognition; tesseract on Linux) and looks the names up in the ranked board the
+//! (our own reader, reader.rs) and looks the names up in the ranked board the
 //! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
 //! itself, only the picture on the screen, like a screenshot tool.
 //! Cost: one screen picture and about 0.1-0.3 s of text recognition per Tab press, on a background thread.
@@ -837,7 +837,7 @@ fn reading(lines: &[String], earlier: &[Vec<String>], b: &Board, st: &HashMap<St
 }
 
 /// The part of the screen the scoreboard is in: the middle, without the outer edges.
-fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
+pub fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
     let (x0, y0) = (w / 10, h / 20);
     (x0, y0, w - 2 * x0, h - 2 * y0)
 }
@@ -884,61 +884,32 @@ fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// Windows' own text recognition on a BGRA picture: every word with its place, put back together into rows.
-#[cfg(windows)]
-fn ocr(mut px: Vec<u8>, mut w: usize, mut h: usize) -> Result<Vec<String>, String> {
-    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
-    use windows::Security::Cryptography::CryptographicBuffer;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+/// The scoreboard's rows. The names are in the left half; the right one is only read when the left has no scoreboard in it.
+pub fn read_screen() -> Result<Vec<String>, String> {
+    let (px, w, h, screen) = board_picture()?;
+    let half = w / 2;
+    let mut rows = read_columns(&px, w, h, screen, 0, half, 1.0);
+    if embark_ids(&rows).len() < 4 {
+        rows.extend(read_columns(&px, w, h, screen, half, w, 1.0));
     }
-    // Windows' text recognition takes pictures up to OcrEngine::MaxImageDimension (about 2,600 px)
-    let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
-    while w > max || h > max {
-        px = half(&px, w, h);
-        w /= 2;
-        h /= 2;
-    }
-    for p in px.chunks_exact_mut(4) {
-        p[3] = 255;
-    }
-    let buf = CryptographicBuffer::CreateFromByteArray(&px).map_err(|e| e.to_string())?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32).map_err(|e| e.to_string())?;
-    // English recognition reads the game's "#" best; German reads it as "Ä" (handled too). Use English when installed.
-    let english = ["en-US", "en-GB"].iter().find_map(|tag| {
-        let lang = windows::Globalization::Language::CreateLanguage(&windows::core::HSTRING::from(*tag)).ok()?;
-        OcrEngine::IsLanguageSupported(&lang).ok().filter(|ok| *ok)?;
-        OcrEngine::TryCreateFromLanguage(&lang).ok()
-    });
-    static SAID: std::sync::Once = std::sync::Once::new();
-    let engine = match english {
-        Some(e) => e,
-        None => {
-            SAID.call_once(|| {
-                crate::log::log("lobby ranks: English text recognition is not installed, using the Windows language (reads # as other letters)")
-            });
-            OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| "Windows text recognition is not installed for your language".to_string())?
-        }
-    };
-    let result = engine.RecognizeAsync(&bitmap).map_err(|e| e.to_string())?.join().map_err(|e| e.to_string())?;
-    // every word with its place on the screen, then the rows put back together (see rows_from_words)
-    let mut words = vec![];
-    for line in result.Lines().map_err(|e| e.to_string())? {
-        if let Ok(ws) = line.Words() {
-            for w in ws {
-                if let (Ok(t), Ok(r)) = (w.Text(), w.BoundingRect()) {
-                    words.push((r.X, r.Y, r.Width, r.Height, t.to_string()));
-                }
-            }
-        }
-    }
-    Ok(rows_from_words(&words))
+    Ok(rows)
 }
 
+/// A second look at the name column only, with more detail, for rows whose name was not found the first time.
+fn read_names_closer() -> Result<Vec<String>, String> {
+    let (px, w, h, screen) = board_picture()?;
+    Ok(read_columns(&px, w, h, screen, 0, w * 45 / 100, 1.35))
+}
+
+/// The rows in the columns `from` to `to` of the picture, with our own reader (reader.rs)
+fn read_columns(px: &[u8], w: usize, h: usize, screen: usize, from: usize, to: usize, detail: f32) -> Vec<String> {
+    let part: Vec<u8> = px.chunks_exact(w * 4).flat_map(|line| &line[from * 4..to * 4]).copied().collect();
+    rows_from_words(&crate::reader::Reader::get().words(&part, to - from, h, screen as f32 / detail))
+}
+
+/// The middle of the screen with its size, and how high the whole screen is
 #[cfg(windows)]
-fn read_screen() -> Result<Vec<String>, String> {
+fn board_picture() -> Result<(Vec<u8>, usize, usize, usize), String> {
     let (sw, sh) = screen_size();
     let (x0, y0, cw, ch) = crop(sw, sh);
     if cw <= 0 || ch <= 0 {
@@ -948,72 +919,16 @@ fn read_screen() -> Result<Vec<String>, String> {
     if px.chunks_exact(4).step_by(97).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8) {
         return Err("The screen picture was black. Set THE FINALS to Windowed Fullscreen".into());
     }
-    ocr(px, cw as usize, ch as usize)
-}
-
-/// A second look at the name column only (the left part of the scoreboard), twice as big. Short names next to the
-/// platform icons ("NIX", "44", "RUDI") are sometimes skipped when the whole scoreboard is read at once.
-#[cfg(windows)]
-fn read_names_closer() -> Result<Vec<String>, String> {
-    let (sw, sh) = screen_size();
-    let (x0, y0, cw, ch) = crop(sw, sh);
-    let nw = cw * 45 / 100;
-    if nw <= 0 || ch <= 0 {
-        return Ok(vec![]);
-    }
-    let px = grab(x0, y0, nw, ch)?;
-    let max = windows::Media::Ocr::OcrEngine::MaxImageDimension().unwrap_or(2600) as i32;
-    if nw * 2 <= max && ch * 2 <= max {
-        ocr(double(&px, nw as usize, ch as usize), nw as usize * 2, ch as usize * 2)
-    } else {
-        ocr(px, nw as usize, ch as usize)
-    }
+    Ok((px, cw as usize, ch as usize, sh as usize))
 }
 
 #[cfg(target_os = "linux")]
-fn read_names_closer() -> Result<Vec<String>, String> {
-    // tesseract already reads every word on its own (--psm 11)
-    Ok(vec![])
+fn board_picture() -> Result<(Vec<u8>, usize, usize, usize), String> {
+    let (px, w, h) = scoreboard_picture()?;
+    // crop() leaves a twentieth away above and below
+    Ok((px, w as usize, h as usize, h as usize * 10 / 9))
 }
 
-/// Doubles a BGRA picture (in-between pixels are the average of their neighbours), so small text reads better.
-#[allow(dead_code)]
-fn double(px: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let (nw, nh) = (w * 2, h * 2);
-    let mut out = vec![0u8; nw * nh * 4];
-    let at = |x: usize, y: usize, c: usize| px[(y.min(h - 1) * w + x.min(w - 1)) * 4 + c] as u32;
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                let (a, b, d, e) = (at(x, y, c), at(x + 1, y, c), at(x, y + 1, c), at(x + 1, y + 1, c));
-                out[((2 * y) * nw + 2 * x) * 4 + c] = a as u8;
-                out[((2 * y) * nw + 2 * x + 1) * 4 + c] = ((a + b) / 2) as u8;
-                out[((2 * y + 1) * nw + 2 * x) * 4 + c] = ((a + d) / 2) as u8;
-                out[((2 * y + 1) * nw + 2 * x + 1) * 4 + c] = ((a + b + d + e) / 4) as u8;
-            }
-        }
-    }
-    out
-}
-
-/// Halves a BGRA picture (average of 2x2 pixels).
-#[allow(dead_code)]
-fn half(px: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let (nw, nh) = (w / 2, h / 2);
-    let mut out = vec![0u8; nw * nh * 4];
-    for y in 0..nh {
-        for x in 0..nw {
-            for c in 0..4 {
-                let s = |dx: usize, dy: usize| px[((y * 2 + dy) * w + x * 2 + dx) * 4 + c] as u32;
-                out[(y * nw + x) * 4 + c] = ((s(0, 0) + s(1, 0) + s(0, 1) + s(1, 1)) / 4) as u8;
-            }
-        }
-    }
-    out
-}
-
-/// The game's window as KDE's window manager sees it (raw pixels through a pipe). On Wayland an X11 picture of the
-/// screen is always black. KWin answers because our menu entry asks for it (system::menu_entry).
 #[cfg(target_os = "linux")]
 fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
     use std::io::Read as _;
@@ -1094,85 +1009,6 @@ fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
     let mut data = img.data;
     mask_own_windows(&mut data, cw, ch, x0, y0);
     Ok((data, cw, ch))
-}
-
-/// Strips of the picture that are read at the same time: (first line, end, first own line, end of the own lines). They
-/// overlap, so a row of text on a border is whole in one of them; a word counts in the strip its middle belongs to.
-#[cfg(target_os = "linux")]
-fn strips(h: usize, n: usize) -> Vec<(usize, usize, usize, usize)> {
-    let over = h / 14;
-    (0..n).map(|i| (i * h / n, (i + 1) * h / n)).map(|(a, b)| (a.saturating_sub(over), (b + over).min(h), a, b)).collect()
-}
-
-#[cfg(target_os = "linux")]
-type Word = (f32, f32, f32, f32, String);
-
-/// One strip of the BGRA picture through tesseract; the words with their place in the whole picture.
-#[cfg(target_os = "linux")]
-fn read_strip(data: &[u8], w: usize, (from, to, own_from, own_to): (usize, usize, usize, usize)) -> Result<Vec<Word>, String> {
-    // write a PPM picture (no image library needed) and let tesseract read it
-    let mut ppm = format!("P6\n{w} {}\n255\n", to - from).into_bytes();
-    ppm.reserve((to - from) * w * 3);
-    for p in data[from * w * 4..to * w * 4].chunks_exact(4) {
-        ppm.extend_from_slice(&[p[2], p[1], p[0]]);
-    }
-    let path = std::env::temp_dir().join(format!("finals-data-scan-{}-{from}.ppm", std::process::id()));
-    std::fs::write(&path, ppm).map_err(|e| e.to_string())?;
-    let res = std::process::Command::new("tesseract").arg(&path).arg("stdout").args(["--psm", "11", "--oem", "1", "tsv"]).env("OMP_THREAD_LIMIT", "1").output();
-    let _ = std::fs::remove_file(&path);
-    let o = res.map_err(|_| "Install tesseract (tesseract-ocr) for the scoreboard reader on Linux".to_string())?;
-    // tsv: level page block par line word left top width height conf text
-    Ok(String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .skip(1)
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() < 12 || f[0] != "5" {
-                return None;
-            }
-            let n = |i: usize| f[i].parse::<f32>().ok();
-            let (y, h) = (n(7)? + from as f32, n(9)?);
-            let mid = y + h / 2.0;
-            (mid >= own_from as f32 && mid < own_to as f32).then_some((n(6)?, y, n(8)?, h, f[11].to_string()))
-        })
-        .collect())
-}
-
-#[cfg(target_os = "linux")]
-pub fn read_screen() -> Result<Vec<String>, String> {
-    let (data, cw, ch) = scoreboard_picture()?;
-    let (w, h) = (cw as usize, ch as usize);
-    // the names are in the left half. Only that: half the time, and more names are read right (measured 2026-12-25 on 96
-    // names: 88 instead of 81). The rest only when the left half has no scoreboard in it
-    let half = w / 2;
-    let lines = read_picture(&columns(&data, w, 0, half), half, h)?;
-    if embark_ids(&lines).len() >= 4 {
-        return Ok(lines);
-    }
-    let mut all = lines;
-    all.extend(read_picture(&columns(&data, w, half, w), w - half, h)?);
-    Ok(all)
-}
-
-/// The columns `from` to `to` of a BGRA picture that is `w` wide, inverted: tesseract reads dark text better.
-#[cfg(target_os = "linux")]
-fn columns(px: &[u8], w: usize, from: usize, to: usize) -> Vec<u8> {
-    px.chunks_exact(w * 4).flat_map(|line| line[from * 4..to * 4].iter().map(|b| 255 - b)).collect()
-}
-
-#[cfg(target_os = "linux")]
-fn read_picture(data: &[u8], w: usize, h: usize) -> Result<Vec<String>, String> {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let n = if cores >= 8 { 4 } else if cores >= 4 { 3 } else { cores.min(2) };
-    let parts: Vec<_> = std::thread::scope(|s| {
-        let jobs: Vec<_> = strips(h, n).into_iter().map(|p| s.spawn(move || read_strip(data, w, p))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("the scoreboard reader stopped".into()))).collect()
-    });
-    let mut words = Vec::new();
-    for p in parts {
-        words.extend(p?);
-    }
-    Ok(rows_from_words(&words))
 }
 
 #[cfg(test)]
@@ -1379,15 +1215,6 @@ mod tests {
         assert!(!is_mode_board(&b("s11tdm", "Team Deathmatch", 14), 12));
     }
 
-    #[test]
-    fn doubling_keeps_the_picture() {
-        let px = vec![0u8, 0, 0, 255, 200, 200, 200, 255];
-        let d = double(&px, 2, 1);
-        assert_eq!(d.len(), 4 * 2 * 4);
-        assert_eq!(&d[0..4], &[0, 0, 0, 255]);
-        assert_eq!(&d[4..8], &[100, 100, 100, 255]);
-        assert_eq!(&d[8..12], &[200, 200, 200, 255]);
-    }
 
     #[test]
     fn menus_are_not_a_scoreboard() {
@@ -1452,73 +1279,5 @@ mod tests {
         assert_eq!(bgra(&raw, 1, 2, 8, 17).unwrap(), [3, 2, 1, 255, 6, 5, 4, 255]);
         assert!(bgra(&raw, 1, 3, 8, 5).is_err() && bgra(&raw, 1, 2, 8, 30).is_err());
     }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn strips_cover_every_line_once() {
-        for n in 1..=3 {
-            let p = strips(1296, n);
-            assert_eq!((p[0].2, p[n - 1].3), (0, 1296));
-            assert!(p.windows(2).all(|q| q[0].3 == q[1].2 && q[0].1 > q[1].2 && q[1].0 < q[0].3));
-        }
-    }
-
-    /// FD_PICTURE=file.ppm (P6): reads it whole and in strips, prints both times
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn strips_read_the_same_names() {
-        let Some(f) = std::env::var_os("FD_PICTURE") else { return };
-        let raw = std::fs::read(f).unwrap();
-        let head: Vec<&[u8]> = raw.splitn(4, |b| *b == b'\n').collect();
-        let size: Vec<usize> = String::from_utf8_lossy(head[1]).split(' ').map(|x| x.parse().unwrap()).collect();
-        let px: Vec<u8> = head[3].chunks_exact(3).flat_map(|c| [c[2], c[1], c[0], 255]).collect();
-        let names = |l: &[String]| { let mut v: Vec<String> = embark_ids(l).into_iter().map(|x| format!("{x:?}")).collect(); v.sort(); v };
-        let t = Instant::now();
-        let whole = rows_from_words(&read_strip(&px, size[0], (0, size[1], 0, size[1])).unwrap());
-        let one = t.elapsed();
-        let t = Instant::now();
-        let parts = read_picture(&px, size[0], size[1]).unwrap();
-        println!("whole {one:?}, strips {:?}, {} names", t.elapsed(), names(&parts).len());
-        assert_eq!(names(&whole), names(&parts));
-    }
-
-    #[test]
-    fn halving_averages() {
-        let px = vec![0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
-        assert_eq!(half(&px, 2, 2), vec![127, 127, 127, 255]);
-    }
 }
 
-/// Measures the reader on pictures of whole screens: BENCH=folder cargo test --release bench_reader -- --ignored --nocapture
-/// (b0.ppm, b1.ppm ... and truth.json with the Embark IDs in each)
-#[cfg(all(test, target_os = "linux"))]
-mod bench {
-    use super::*;
-    #[test]
-    #[ignore]
-    fn bench_reader() {
-        let dir = std::path::PathBuf::from(std::env::var("BENCH").unwrap());
-        let truth: Vec<Vec<String>> = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
-        for new in [false, true] {
-            let (mut hit, mut all, t) = (0, 0, Instant::now());
-            for (k, ids) in truth.iter().enumerate() {
-                let raw = std::fs::read(dir.join(format!("b{k}.ppm"))).unwrap();
-                let (w, h) = (2560usize, 1440usize);
-                let px = &raw[raw.len() - w * h * 3..];
-                let (x0, y0, cw, ch) = crop(w as i32, h as i32);
-                let mut c = vec![];
-                for y in y0..y0 + ch {
-                    for x in x0..x0 + cw {
-                        let i = (y as usize * w + x as usize) * 3;
-                        c.extend_from_slice(&[px[i + 2], px[i + 1], px[i], 255]);
-                    }
-                }
-                let (cw, ch) = (cw as usize, ch as usize);
-                let lines = if new { read_picture(&columns(&c, cw, 0, cw / 2), cw / 2, ch) } else { read_picture(&c, cw, ch) }.unwrap();
-                let rows: Vec<Row> = ids.iter().enumerate().map(|(i, n)| Row { rank: i as u32 + 1, name: n.clone(), ..Default::default() }).collect();
-                hit += match_lines(&lines, &rows, "").players.len();
-                all += ids.len();
-            }
-            println!("{}: {hit} of {all} players, {} ms each", if new { "name column" } else { "whole board" }, t.elapsed().as_millis() / truth.len() as u128);
-        }
-    }
-}

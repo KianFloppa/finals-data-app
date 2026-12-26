@@ -18,6 +18,7 @@ mod log;
 mod net;
 mod overlay;
 mod ping;
+mod reader;
 mod scan;
 mod settings;
 mod signals;

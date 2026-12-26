@@ -80,7 +80,7 @@ Written in Rust.
   Since 1.0.18 the panel follows the key: it fades in when the key goes down (the last reading of the match at once,
   a newer one right after, at most every 4 s) and fades out when the key is let go. The app's own windows are blanked
   out of the screen picture, so it never reads its own panel or pop-ups.
-  Text recognition returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back
+  The reader returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back
   together by their position on the screen. The last reading's text stays in `lobby-ranks-last.txt` next to the log
   (this computer only, replaced on every reading) so a misread can be checked.
   Since 1.0.19: rows with stats but no name (short names next to the platform icons were sometimes skipped) get a
@@ -140,7 +140,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 | Change game files | Only the player's own settings, when a button is pressed: `GameUserSettings.ini` (the game's menu settings) and, while the game is closed, a whole copy of the key file the game itself wrote. Never a file of the installed game |
 | Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button or, with "Help the server status page" switched on, every 10 minutes while the game runs. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
-| Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read with the text recognition built into Windows. Nothing is saved or sent anywhere |
+| Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read by the app itself (`src/reader.rs`), on this computer. Nothing is saved or sent anywhere |
 
 The Tab key is read with `GetAsyncKeyState` (the same way push-to-talk keys work), only while lobby ranks is on and the
 game is in front.
@@ -161,10 +161,10 @@ The pop-ups show over **Windowed Fullscreen** (borderless). Exclusive fullscreen
 - **Linux** (x86_64, glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora, Arch, SteamOS desktop mode) with WebKitGTK 4.1
   (`libwebkit2gtk-4.1-0`). Make the file runnable (`chmod +x FinalsData-linux-x86_64`) and start it; on its first start it
   adds itself to your app menu. Tray icon: built in (GNOME needs its AppIndicator extension); the
-  desktop draws its menu. Lobby ranks on Linux: X11 or
-  XWayland and `tesseract`. On Wayland the app draws its windows through Xwayland; the pop-ups place
-  themselves (X11 override redirect), above a fullscreen game and at the desktop's scale. Lobby ranks on Wayland: KDE Plasma, with `tesseract`
-  and its English data. On the Steam Deck, overlays show in desktop mode, not in Game Mode.
+  desktop draws its menu. Lobby ranks on Linux: X11, or
+  KDE Plasma on Wayland. On Wayland the app draws its windows through Xwayland; the pop-ups place
+  themselves (X11 override redirect), above a fullscreen game and at the desktop's scale.
+  On the Steam Deck, overlays show in desktop mode, not in Game Mode.
 
 ## Build
 
@@ -191,7 +191,8 @@ cargo test
 | `src/watch.rs` | rank watcher: reads the boards after each refresh, works out the pop-ups (`change_toast`, unit tested) |
 | `src/embark.rs` | reads Embark's board pages, finds a player by Embark, Steam, PlayStation or Xbox name |
 | `src/overlay.rs`, `assets/overlay.html` | the pop-up and the lobby panel (local page, strict CSP, outside text only as plain text) |
-| `src/scan.rs` | lobby ranks: screenshot, text recognition, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
+| `src/reader.rs` | our own text reader for the scoreboard, the same on Windows and Linux (how it was trained: `tools/reader`) |
+| `src/scan.rs` | lobby ranks: screenshot, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update (at start before any window, then every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |
