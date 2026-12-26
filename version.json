@@ -1,0 +1,15 @@
+{
+  "version": "1.10.0",
+  "date": "2026-12-26",
+  "notes": "test build",
+  "windows": {
+    "file": "FinalsData.exe",
+    "sha256": "613d75da1db6c481f7fea5d6002e22c68757eb7515a0b63e218dc2f7720467d9",
+    "size": 4004864
+  },
+  "linux": {
+    "file": "FinalsData-linux-x86_64",
+    "sha256": "ff07c2bcdf002e67485dd70ffa44d1f4389d1d025328b803692b9cc9b6775ec4",
+    "size": 6386408
+  }
+}
