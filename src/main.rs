@@ -50,7 +50,34 @@ pub const SITE_LIVE: &str = "https://finals-data.app";
 const SITE_OLD: &str = "https://thefinals-data.pages.dev";
 
 fn moved_file() -> std::path::PathBuf {
-    settings::data_dir().join("moved")
+    // not "moved": 1.11.0 wrote that one also when the new address could not be opened yet
+    settings::data_dir().join("came-over")
+}
+
+/// The new address is young: some routers and providers remember for a while that it did not exist, and some networks block new names.
+/// Then the app stays on the old one, which goes on working. 1: use the old one
+static ONLY_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn only_old() -> bool {
+    ONLY_OLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Can both names be found? Asks on its own thread (the start waits 2 seconds at most), and again every minute until the new one is there.
+fn look_for_the_new_address() {
+    let found = |site: &str| std::net::ToSocketAddrs::to_socket_addrs(&(site.trim_start_matches("https://"), 443)).is_ok_and(|mut a| a.next().is_some());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let old = !found(SITE_LIVE) && found(SITE_OLD);
+            ONLY_OLD.store(old, std::sync::atomic::Ordering::Relaxed);
+            let _ = tx.send(());
+            if !old {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
 /// The address to open first
@@ -69,7 +96,7 @@ pub(crate) fn site() -> String {
     if let Ok(s) = std::env::var("FD_SITE") {
         return s.trim_end_matches('/').to_string();
     }
-    SITE_LIVE.to_string()
+    if only_old() { SITE_OLD } else { SITE_LIVE }.to_string()
 }
 
 fn site_host() -> String {
@@ -228,7 +255,7 @@ fn init_script(over: bool) -> String {
     format!(
         r#"(function () {{
   if (location.hostname !== "{host}" && location.origin !== "{old}") return;
-  window.__FD_APP__ = {{ version: "{v}", os: "{os}", over: {over}, moves: true }};
+  window.__FD_APP__ = {{ version: "{v}", os: "{os}", over: {over}, moves: {moves} }};
   window.__fdSend = function (m) {{ try {{ window.ipc.postMessage(JSON.stringify(m)); }} catch (e) {{}} }};
   var mark = function () {{ if (document.documentElement) document.documentElement.classList.add("inApp"); }};
   mark(); document.addEventListener("DOMContentLoaded", mark);
@@ -236,7 +263,8 @@ fn init_script(over: bool) -> String {
         v = update::VERSION,
         os = os(),
         host = site_host(),
-        old = SITE_OLD
+        old = SITE_OLD,
+        moves = !only_old()
     )
 }
 
@@ -299,7 +327,7 @@ impl App {
             .with_background_color((15, 15, 18, 255))
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(|url| {
-                if under(&url, SITE_LIVE) && !moved_file().exists() {
+                if under(&url, SITE_LIVE) && !only_old() && !moved_file().exists() {
                     let _ = std::fs::write(moved_file(), "");
                 }
                 if from_site(&url) || url.starts_with("about:") || url.starts_with("blob:") || url.starts_with("data:")
@@ -887,6 +915,7 @@ fn main() {
         return;
     }
     update::cleanup_old();
+    look_for_the_new_address();
     // updates first: a new version installs before any window opens (a second or two). Slow or no internet: the app
     // opens after a few seconds anyway and tries again in the background.
     if !just_updated && Settings::load().auto_update {

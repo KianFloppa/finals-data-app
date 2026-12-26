@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BASE_LIVE: &str = "https://finals-data.app/app";
 
 /// Where updates come from. Test builds (debug) can use FD_UPDATE=http://127.0.0.1:8765/app.
 fn base() -> String {
@@ -20,7 +19,7 @@ fn base() -> String {
     if let Ok(b) = std::env::var("FD_UPDATE") {
         return b.trim_end_matches('/').to_string();
     }
-    BASE_LIVE.to_string()
+    format!("{}/app", crate::site())
 }
 
 #[derive(Clone, Debug, Deserialize)]
