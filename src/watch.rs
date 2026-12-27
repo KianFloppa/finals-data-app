@@ -291,6 +291,9 @@ impl Watcher {
                         if self.s.scanner {
                             lines.push("Lobby ranks is on: hold Tab on the scoreboard".into());
                         }
+                        if self.s.over {
+                            lines.push(format!("{}: this app over the game", self.s.over_keys));
+                        }
                         lines.extend(crate::game_settings::start_line());
                         (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS-DATA","big":"","side":"THE FINALS detected",
                             "lines":lines,"league":"","sound":""})));

@@ -108,7 +108,9 @@ pub fn create(
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)
-        .with_resizable(false)
+        // Linux: GTK never makes a window smaller that isn't resizable, so with a smaller size it stood half off the screen. Nobody can
+        // pull at it either way: it has no border and takes no mouse
+        .with_resizable(cfg!(target_os = "linux"))
         .with_focused(false)
         .with_focusable(false)
         .with_visible(false)
@@ -155,7 +157,14 @@ pub fn create(
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
-        builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
+        let v = builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?;
+        // drawn by the processor: a few lines of text need no graphics card, and its memory and time belong to the game
+        use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt as _, WebViewExt as _};
+        use wry::WebViewExtUnix as _;
+        if let Some(settings) = v.webview().settings() {
+            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+        }
+        v
     };
     let o = Overlay { kind, window, webview, visible: false };
     o.load_custom_sounds();
@@ -234,45 +243,61 @@ pub fn game_monitor(window: &tao::window::Window) -> Option<tao::monitor::Monito
     })
 }
 
+/// x, y, width and height of a window of this size on this screen (x, y, width, height). It always stays inside: a size that has no
+/// room there gets as much as there is.
+fn place_on(kind: Kind, s: &Settings, [mx, my, mw, mh]: [f64; 4], (w, h): (f64, f64), sf: f64) -> [f64; 4] {
+    let pad = 6.0 * sf;
+    let pos = if kind == Kind::Toast { s.corner.as_str() } else { s.scan_pos.as_str() };
+    // bottom: pop-ups above the taskbar's place, the panel above the health bar (the scoreboard ends above it)
+    let below = if !pos.starts_with("bottom") { pad } else if kind == Kind::Toast { 60.0 * sf } else { PANEL_BOTTOM * sf };
+    let (w, h) = (w.min(mw - 2.0 * pad).round(), h.min(mh - pad - below).round());
+    // pop-ups stand on the right when nothing else is said, the panel on the left
+    let right = pos.contains("right") || (kind == Kind::Toast && !pos.contains("left") && !pos.contains("center"));
+    let x = if right { mx + mw - w - pad } else if pos.contains("center") { mx + (mw - w) / 2.0 } else { mx + pad };
+    let y = if pos.starts_with("bottom") {
+        my + mh - h - below
+    } else if pos.starts_with("top") || kind == Kind::Toast {
+        my + pad
+    } else {
+        my + (mh - h) / 2.0
+    };
+    [x.round(), y.round(), w, h]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Every size in every place on every usual screen: the whole window is on it
+    #[test]
+    fn never_off_the_screen() {
+        for (kind, places) in [(Kind::Toast, &["top-right", "top-left", "top-center", "bottom-right", "bottom-left"][..]),
+            (Kind::Panel, &["bottom-left", "top-left", "left", "bottom-right", "top-right", "right", "bottom-center"][..])] {
+            for place in places {
+                for [mx, my, mw, mh] in [[0.0, 0.0, 1280.0, 720.0], [1920.0, -200.0, 1920.0, 1080.0], [0.0, 0.0, 2560.0, 1440.0], [0.0, 0.0, 3840.0, 2160.0]] {
+                    for scale in [60, 100, 160] {
+                        for sf in [1.0, 1.25, 2.0] {
+                            let s = Settings { corner: place.to_string(), scan_pos: place.to_string(), scale, scan_scale: scale, ..Settings::default() };
+                            let (w, h) = logical_size(kind, &s);
+                            let [x, y, w, h] = place_on(kind, &s, [mx, my, mw, mh], (w * sf, h * sf), sf);
+                            assert!(x >= mx && y >= my && x + w <= mx + mw && y + h <= my + mh && w > 200.0 && h > 200.0, "{place} {mw}x{mh} {scale} % {sf}: {x} {y} {w} {h}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Overlay {
     /// Where the window goes: (x, y, width, height) in screen pixels, plus the monitor's position, size and scale.
     fn frame(&self, s: &Settings) -> Option<([f64; 4], [f64; 4], f64)> {
         let m = game_monitor(&self.window).or_else(|| self.window.primary_monitor()).or_else(|| self.window.current_monitor())?;
         let sf = m.scale_factor() * desktop_scale();
         let (lw, lh) = logical_size(self.kind, s);
-        let (w, h) = ((lw * sf).round(), (lh * sf).round());
         let (mx, my) = (m.position().x as f64, m.position().y as f64);
         let (mw, mh) = (m.size().width as f64, m.size().height as f64);
-        let pad = 6.0 * sf;
-        let (x, y) = match self.kind {
-            Kind::Toast => match s.corner.as_str() {
-                "top-left" => (mx + pad, my + pad),
-                "top-center" => (mx + (mw - w) / 2.0, my + pad),
-                "bottom-right" => (mx + mw - w - pad, my + mh - h - 60.0 * sf),
-                "bottom-left" => (mx + pad, my + mh - h - 60.0 * sf),
-                _ => (mx + mw - w - pad, my + pad),
-            },
-            Kind::Panel => {
-                // bottom: above the health bar in the bottom corner (the scoreboard ends above it)
-                let pos = s.scan_pos.as_str();
-                let x = if pos.contains("right") {
-                    mx + mw - w - pad
-                } else if pos.contains("center") {
-                    mx + (mw - w) / 2.0
-                } else {
-                    mx + pad
-                };
-                let y = if pos.starts_with("top") {
-                    my + pad
-                } else if pos.starts_with("bottom") {
-                    my + mh - h - PANEL_BOTTOM * sf
-                } else {
-                    my + (mh - h) / 2.0
-                };
-                (x, y)
-            }
-        };
-        Some(([x, y, w, h], [mx, my, mw, mh], sf))
+        let at = place_on(self.kind, s, [mx, my, mw, mh], (lw * sf, lh * sf), sf);
+        Some((at, [mx, my, mw, mh], sf))
     }
 
     /// Puts the window in the chosen corner of the main screen (the game's screen in most setups).
@@ -355,6 +380,10 @@ impl Overlay {
             PANEL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         show_no_focus(&self.window);
+    }
+
+    pub fn visible(&self) -> bool {
+        self.visible
     }
 
     pub fn hide(&mut self) {

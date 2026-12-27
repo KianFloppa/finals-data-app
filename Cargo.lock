@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "finals-data"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
@@ -675,6 +675,7 @@ dependencies = [
  "tao",
  "tray-icon",
  "ureq",
+ "webkit2gtk",
  "windows",
  "windows-sys 0.59.0",
  "wry",

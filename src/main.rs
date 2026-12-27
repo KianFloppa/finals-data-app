@@ -27,6 +27,8 @@ mod system;
 mod traymenu;
 #[cfg(target_os = "linux")]
 mod linuxtray;
+#[cfg(target_os = "linux")]
+mod kdekeys;
 mod update;
 mod watch;
 
@@ -116,8 +118,12 @@ pub enum UserEvent {
     #[cfg(windows)]
     Tray(TrayIconEvent),
     Hotkey(u32),
+    #[cfg(target_os = "linux")]
+    KdeKey(Key),
     /// the game has the focus again, while the app was over it
     OverLeft,
+    /// the app was over the game a minute ago
+    OverOld,
     Show,
     Update(Option<update::UpdateInfo>, bool),
     /// Result of "Check for updates" (tray or settings page).
@@ -133,6 +139,8 @@ pub enum UserEvent {
 pub enum TrayAction {
     Play,
     Open,
+    /// the app over the game, like its key
+    Over,
     Settings,
     ShowRank,
     Servers,
@@ -147,10 +155,22 @@ pub enum TrayAction {
 
 /// What a hotkey does
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Key {
+pub enum Key {
     Rank,
     Over,
     Aim,
+}
+#[cfg(target_os = "linux")]
+impl Key {
+    const ALL: [Key; 3] = [Key::Rank, Key::Over, Key::Aim];
+    /// The name KDE keeps it under
+    fn word(self) -> &'static str {
+        match self {
+            Key::Rank => "rank",
+            Key::Over => "over",
+            Key::Aim => "aim",
+        }
+    }
 }
 
 /// The app over the game (1.10.0): a normal window without a frame, on top, made at the first press of its key. Hidden it does
@@ -182,6 +202,8 @@ struct TrayParts {
 #[derive(Clone)]
 struct TrayState {
     paused: bool,
+    /// the keys that put the app over the game
+    over: String,
     /// "Version x: check for updates", "...: up to date" or "Update from ..."
     update: String,
 }
@@ -228,6 +250,11 @@ struct App {
     announce_later: bool,
     game_running: bool,
     hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
+    /// KDE's own way to global keys (kdekeys.rs), and which ones it has now. The outer None: not looked yet
+    #[cfg(target_os = "linux")]
+    kde_keys: Option<Option<kdekeys::KdeKeys>>,
+    #[cfg(target_os = "linux")]
+    kde_on: Vec<Key>,
     /// the hotkeys that are registered now (RegisterHotKey on Windows, XGrabKey on Linux; no keyboard hook)
     hotkeys_on: Vec<(Key, global_hotkey::hotkey::HotKey)>,
     /// what was tried last, so a taken key is not tried again and again
@@ -428,12 +455,31 @@ impl App {
             return;
         }
         o.shown = false;
+        o.since = std::time::Instant::now();
         o.w.window.set_visible(false);
         system::give_back(o.before);
         self.over_tell();
         if !self.game_running {
             self.over = None; // nothing to come back to: free its memory
+            return;
         }
+        // in the game it stays for a minute, so it is there at once when somebody looks twice. Then the game gets the memory
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(61));
+            let _ = p.send_event(UserEvent::OverOld);
+        });
+    }
+
+    /// The game is closed: the windows for it go, with their memory (graphics card included). They are made
+    /// again when they are needed.
+    fn free_windows(&mut self) {
+        for o in [&mut self.toast, &mut self.panel] {
+            if o.as_ref().is_some_and(|o| !o.visible()) {
+                *o = None;
+            }
+        }
+        self.over = None;
     }
 
     fn over_tell(&self) {
@@ -496,6 +542,7 @@ impl App {
     fn tray_action(&mut self, target: &EventLoopWindowTarget<UserEvent>, cf: &mut ControlFlow, a: TrayAction) {
         match a {
             TrayAction::Open => self.open_main(target, ""),
+            TrayAction::Over => self.over_key(target, false),
             TrayAction::Settings => self.open_main(target, "/app/"),
             TrayAction::Play => start_game(),
             TrayAction::ShowRank => {
@@ -517,7 +564,13 @@ impl App {
             TrayAction::Ping => self.open_main(target, "/app/ping/"),
             TrayAction::Game => self.open_main(target, "/app/game/"),
             TrayAction::Update => self.install_update(target),
-            TrayAction::Exit => *cf = ControlFlow::Exit,
+            TrayAction::Exit => {
+                #[cfg(target_os = "linux")]
+                if let Some(Some(kde)) = &self.kde_keys {
+                    self.kde_on.drain(..).for_each(|k| kde.drop_key(k.word()));
+                }
+                *cf = ControlFlow::Exit
+            }
         }
     }
 
@@ -560,6 +613,17 @@ impl App {
         self.push_state();
     }
 
+    fn key_pressed(&mut self, target: &EventLoopWindowTarget<UserEvent>, k: Key) {
+        match k {
+            Key::Rank => {
+                log::log("rank hotkey");
+                let _ = self.watch_tx.send(watch::Cmd::ShowRankNow);
+            }
+            Key::Over => self.over_key(target, false),
+            Key::Aim => self.over_key(target, true),
+        }
+    }
+
     fn sync_hotkey(&mut self) {
         let s = &self.s;
         let want = [(Key::Rank, s.hotkey, &s.hotkey_keys, "rank"), (Key::Over, s.over, &s.over_keys, "app over the game"), (Key::Aim, s.aim, &s.aim_keys, "aim training")]
@@ -568,6 +632,45 @@ impl App {
         if tried == self.hotkey_tried {
             return;
         }
+        if let Some(t) = &self.tray {
+            t.state.lock().unwrap().over = want.iter().find(|x| x.0 == Key::Over).map(|x| x.1.clone()).unwrap_or_default();
+        }
+        #[cfg(target_os = "linux")]
+        let want = {
+            let p = Mutex::new(self.proxy.clone());
+            let kde = self.kde_keys.get_or_insert_with(|| {
+                let k = kdekeys::KdeKeys::start(move |word| {
+                    if let Some(key) = Key::ALL.into_iter().find(|k| k.word() == word) {
+                        let _ = p.lock().unwrap().send_event(UserEvent::KdeKey(key));
+                    }
+                });
+                log::log(if k.is_some() { "keys: from KDE, they work everywhere" } else { "keys: from the X server" });
+                k
+            });
+            if let Some(kde) = kde {
+                for old in self.kde_on.drain(..) {
+                    kde.drop_key(old.word());
+                }
+                let mut rest = vec![];
+                for (key, keys, name) in want {
+                    match settings::hotkey(&keys).as_ref().and_then(kdekeys::qt_key) {
+                        Some(n) if kde.set(key.word(), &format!("Shows: {name}"), n) => self.kde_on.push(key),
+                        Some(_) => {
+                            log::log(format!("hotkey {keys}: KDE did not give it"));
+                            self.update_msg = format!("{keys} is taken already, so the key for \"{name}\" is off. Pick other keys in the settings.");
+                        }
+                        None => rest.push((key, keys, name)),
+                    }
+                }
+                if rest.is_empty() {
+                    self.hotkey_tried = tried;
+                    return;
+                }
+                rest
+            } else {
+                want
+            }
+        };
         if self.hotkeys.is_none() {
             match global_hotkey::GlobalHotKeyManager::new() {
                 Ok(m) => self.hotkeys = Some(m),
@@ -1015,6 +1118,10 @@ fn main() {
         last_share: None,
         reminded: None,
         hotkeys: None,
+        #[cfg(target_os = "linux")]
+        kde_keys: None,
+        #[cfg(target_os = "linux")]
+        kde_on: vec![],
         hotkeys_on: vec![],
         hotkey_tried: String::new(),
     };
@@ -1067,6 +1174,17 @@ fn main() {
                     let start = if first_run { "/app/".to_string() } else { String::new() };
                     app.open_main(target, &start);
                 }
+                // test builds: FD_SCRIPT=file, a line each: how many ms to wait, then a message as the site sends it
+                #[cfg(debug_assertions)]
+                if let Some(t) = std::env::var_os("FD_SCRIPT").and_then(|f| std::fs::read_to_string(f).ok()) {
+                    let p = app.proxy.clone();
+                    std::thread::spawn(move || {
+                        for (ms, m) in t.lines().filter_map(|l| l.split_once(' ')) {
+                            std::thread::sleep(Duration::from_millis(ms.parse().unwrap_or(0)));
+                            let _ = p.send_event(UserEvent::SiteIpc(m.into()));
+                        }
+                    });
+                }
                 // test builds: FD_DEMO=1 shows a test pop-up and the panel a few seconds after start
                 #[cfg(debug_assertions)]
                 if std::env::var_os("FD_DEMO").is_some() {
@@ -1113,10 +1231,19 @@ fn main() {
                 app.pinging = false;
                 app.pages(&format!("window.__fdApp && window.__fdApp.ping && window.__fdApp.ping({r})"));
             }
+            Event::UserEvent(UserEvent::OverOld) => {
+                if app.over.as_ref().is_some_and(|o| !o.shown && o.since.elapsed() >= Duration::from_secs(60)) {
+                    app.over = None;
+                }
+            }
             Event::UserEvent(UserEvent::OverlayIdle(kind)) => {
+                let playing = app.game_running;
                 let o = if kind == overlay::Kind::Toast { &mut app.toast } else { &mut app.panel };
-                if let Some(o) = o {
-                    o.hide();
+                if let Some(w) = o {
+                    w.hide();
+                    if !playing {
+                        *o = None; // every window is a small browser of its own: without a game its memory is free again at once
+                    }
                 }
             }
             Event::UserEvent(UserEvent::Watch(watch::Out::Toast(t))) => app.toast(target, &t),
@@ -1156,7 +1283,7 @@ fn main() {
                 app.status = st;
                 app.push_state();
                 if closed_now {
-                    app.over = None;
+                    app.free_windows();
                     app.install_when_idle();
                 }
                 if closed_now && app.announce_later {
@@ -1249,15 +1376,13 @@ fn main() {
                     app.over_hide();
                 }
             }
-            Event::UserEvent(UserEvent::Hotkey(id)) => match app.hotkeys_on.iter().find(|(_, k)| k.id() == id).map(|x| x.0) {
-                Some(Key::Rank) => {
-                    log::log("rank hotkey");
-                    let _ = app.watch_tx.send(watch::Cmd::ShowRankNow);
+            Event::UserEvent(UserEvent::Hotkey(id)) => {
+                if let Some(k) = app.hotkeys_on.iter().find(|(_, k)| k.id() == id).map(|x| x.0) {
+                    app.key_pressed(target, k);
                 }
-                Some(Key::Over) => app.over_key(target, false),
-                Some(Key::Aim) => app.over_key(target, true),
-                None => {}
-            },
+            }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(UserEvent::KdeKey(k)) => app.key_pressed(target, k),
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Tray(e)) => {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
@@ -1301,6 +1426,7 @@ fn tray_items(t: &TrayState) -> Vec<(traymenu::Item, TrayAction)> {
     vec![
         it("Open FINALS-DATA".into(), false, TrayAction::Open),
         it("Start THE FINALS".into(), false, TrayAction::Play),
+        it(if t.over.is_empty() { "Open over the game".into() } else { format!("Open over the game ({})", t.over) }, false, TrayAction::Over),
         it("Overlay settings".into(), false, TrayAction::Settings),
         it("Show my rank now".into(), false, TrayAction::ShowRank),
         it("Server status".into(), true, TrayAction::Servers),
@@ -1324,7 +1450,7 @@ fn tray_tip(paused: bool) -> String {
 }
 
 fn make_tray(paused: bool, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) -> Option<TrayParts> {
-    let state = Arc::new(Mutex::new(TrayState { paused, update: format!("Version {}: check for updates", update::VERSION) }));
+    let state = Arc::new(Mutex::new(TrayState { paused, over: String::new(), update: format!("Version {}: check for updates", update::VERSION) }));
     let rgba = include_bytes!("../assets/icon/icon32.rgba").to_vec();
     // no system menu: a right click opens the custom one (traymenu.rs)
     #[cfg(windows)]
