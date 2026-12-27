@@ -1,6 +1,7 @@
 //! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held on the match
 //! scoreboard (1.0.11: only when the picture shows a real scoreboard, never in the menus),
-//! it takes ONE picture of the middle of the screen (a new one at most every 4 seconds), reads the text in it
+//! it takes ONE picture of the middle of the screen (a new one at most every 4 seconds, one more when somebody is missing, and one
+//! every second with the setting scan_live), reads the text in it
 //! (our own reader, reader.rs) and looks the names up in the ranked board the
 //! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
 //! itself, only the picture on the screen, like a screenshot tool.
@@ -219,6 +220,18 @@ pub fn rows_without_id(lines: &[String]) -> usize {
             numbers >= 2 && embark_ids(std::slice::from_ref(*l)).is_empty()
         })
         .count()
+}
+
+/// Which earlier readings of a match still count. Every row had its name: only the last one, so whoever left is gone with the second
+/// reading without him. Rows without a name: all, one of them may be in there.
+fn still_count(earlier: &[Vec<String>], nameless: usize) -> &[Vec<String>] {
+    if nameless == 0 { &earlier[earlier.len().saturating_sub(1)..] } else { earlier }
+}
+
+/// Somebody from the last reading is not in this one: he left, or this reading missed him.
+fn somebody_missing(now: &[String], last: Option<&Vec<String>>) -> bool {
+    let ids = embark_ids(now);
+    last.is_some_and(|l| embark_ids(l).iter().any(|(n, _)| !ids.iter().any(|(m, _)| same_name(m, n))))
 }
 
 /// Same name, or one misread letter in a name of 6 letters or more (same length: text recognition swaps letters,
@@ -599,15 +612,17 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let mut key = KeyWatch { read: None, vk: 0x09, name: String::new() };
     // this key press: crossed the threshold, the panel is showing, readings tried, the next try; the last result
     let (mut pressed, mut shown, mut tries, mut next_try) = (false, false, 0u32, Instant::now());
+    // the next reading of a press that already gave a panel, and how many of those saw no scoreboard
+    let (mut again, mut blind): (Option<Instant>, u32) = (None, 0);
     // the last panel of this match: when it was read (both clocks) and what it showed
     let mut last_panel: Option<(Instant, std::time::SystemTime, Value)> = None;
     // the last readings of this match: a name read once stays, even if the next reading misses it
     let mut earlier: Vec<(Instant, std::time::SystemTime, Vec<String>)> = vec![];
     loop {
-        let (on, me, lobby_board, lobby_best) = {
+        let (on, me, lobby_board, lobby_best, live) = {
             let s = settings.lock().unwrap();
             // holding the scoreboard key is a request, so lobby ranks works even while pop-ups are paused
-            (s.scanner, s.player.clone(), s.lobby_board.clone(), s.lobby_best)
+            (s.scanner, s.player.clone(), s.lobby_board.clone(), s.lobby_best, s.scan_live)
         };
         if !on {
             held = Duration::ZERO;
@@ -650,6 +665,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
         if held >= Duration::from_millis(100) && !pressed {
             pressed = true;
             tries = 0;
+            (again, blind) = (None, 0);
             next_try = Instant::now();
             if last_panel.as_ref().is_some_and(|(_, at, _)| match_ended_since(*at)) {
                 last_panel = None;
@@ -662,12 +678,15 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
             }
         }
         // a new reading: at most every 4 s; while the scoreboard is still opening, again after 150 ms (up to 5 tries)
+        // After a panel: once more when somebody was missing, and with scan_live every second
+        let more = pressed && again.is_some_and(|t| Instant::now() >= t);
         let due = pressed
             && tries < 5
             && Instant::now() >= next_try
-            && (tries > 0 || last.is_none_or(|t| t.elapsed() > Duration::from_secs(4)));
-        if due {
-            tries += 1;
+            && (tries > 0 || live || last.is_none_or(|t| t.elapsed() > Duration::from_secs(4)));
+        if due || more {
+            tries += u32::from(!more);
+            again = None;
             next_try = Instant::now() + Duration::from_millis(150);
             last = Some(Instant::now());
             // the ranked board: the one the rank watcher already has, or our own copy (refreshed every 30 min)
@@ -696,11 +715,14 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
                     earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
                     let before: Vec<Vec<String>> = earlier.iter().map(|e| e.2.clone()).collect();
-                    let look = |lines: &[String]| reading(lines, &before, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
-                    let mut found = look(&lines);
-                    let mut log_line = format!("{} rows, {}", lines.len(), found.log);
+                    // the most names one reading of this match had: a single reading often misses one or two
+                    let most = before.iter().map(|e| match_lines(e, &[], &me).ids).max().unwrap_or(0);
+                    let look = |lines: &[String], nameless: usize| reading(lines, still_count(&before, nameless), most, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
                     // names the first reading skipped (stats without a name): look at the name column again, bigger
                     let skipped = rows_without_id(&lines);
+                    let mut nameless = skipped;
+                    let mut found = look(&lines, nameless);
+                    let mut log_line = format!("{} rows, {}", lines.len(), found.log);
                     if found.panel.is_some() && skipped > 0 {
                         if let Some(p) = &found.panel {
                             if pressed {
@@ -714,7 +736,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                                 let before = found.ids;
                                 lines.push("--- the name column again, bigger ---".into());
                                 lines.extend(more);
-                                found = look(&lines);
+                                nameless = skipped.saturating_sub(match_lines(&lines, &[], &me).ids.saturating_sub(before));
+                                found = look(&lines, nameless);
                                 log_line += &format!("; {skipped} rows without a name, second look: {} more IDs ({} ms)", found.ids.saturating_sub(before), t.elapsed().as_millis());
                             }
                             Ok(_) => {}
@@ -728,7 +751,11 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     match found.panel {
                         Some(panel) => {
                             tries = 5; // done for this press
-                            if pressed {
+                            blind = 0;
+                            let missing = !more && nameless == 0 && somebody_missing(&fresh, before.last());
+                            again = (missing || live).then(|| Instant::now() + Duration::from_millis(if missing { 350 } else { 1000 }));
+                            // nothing new: nothing to draw
+                            if pressed && !(shown && last_panel.as_ref().is_some_and(|l| l.2 == panel)) {
                                 out(ScanOut::Panel(panel.clone()));
                                 shown = true;
                             }
@@ -742,7 +769,10 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                         // Two readings without a scoreboard while the last panel shows: not in a match, so it goes.
                         None => {
                             crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", found.ids));
-                            if tries >= 2 && shown {
+                            blind += u32::from(more);
+                            if more && blind < 2 {
+                                again = Some(Instant::now() + Duration::from_millis(350));
+                            } else if (tries >= 2 || more) && shown {
                                 shown = false;
                                 last_panel = None;
                                 out(ScanOut::PanelHide);
@@ -774,7 +804,7 @@ struct Reading {
 }
 
 /// Matches the text read from the screen with Ranked and every mode board, and builds the panel.
-fn reading(lines: &[String], earlier: &[Vec<String>], b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
     // whether this is a scoreboard, and how many are on it, says this reading alone; who they are, the earlier ones too
     let scan = match_lines(lines, &b.rows, me);
     let all: Vec<String> = if scan.is_scoreboard() { lines.iter().chain(earlier.iter().flatten()).cloned().collect() } else { lines.to_vec() };
@@ -790,8 +820,7 @@ fn reading(lines: &[String], earlier: &[Vec<String>], b: &Board, st: &HashMap<St
     }
     // which mode: the setting, or (auto) the board most players here are on
     let auto = lobby_board.eq_ignore_ascii_case("auto");
-    // the most names one reading of this match had: a single reading often misses one or two
-    let most = earlier.iter().map(|e| match_lines(e, &[], me).ids).max().unwrap_or(0).max(scan.ids);
+    let most = most.max(scan.ids);
     let possible: Vec<BoardHits> = hits
         .iter()
         .filter(|h| !too_many_for(&h.label, most))
@@ -1127,10 +1156,26 @@ mod tests {
         let b = |slug: &str, name: &str| embark::BoardInfo { slug: slug.into(), name: name.into(), season: 12, ..Default::default() };
         ranked.live = vec![b("s12ps", "PowerShift"), b("s12bo", "Blast Off")];
         let st: HashMap<String, (Instant, Arc<Board>)> = HashMap::from([("s12ps".into(), (Instant::now(), Arc::new(on(6)))), ("s12bo".into(), (Instant::now(), Arc::new(on(3))))]);
-        assert_eq!(reading(&ids, &[], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
-        assert_eq!(reading(&ids[..10], &[], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
+        assert_eq!(reading(&ids, &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+        assert_eq!(reading(&ids[..10], &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
         // this reading missed two, an earlier one of the match had all twelve
-        assert_eq!(reading(&ids[..10], &[ids.clone()], &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+        assert_eq!(reading(&ids[..10], &[ids.clone()], 12, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+    }
+    #[test]
+    fn who_left_is_gone_with_the_second_reading() {
+        let all: Vec<String> = (0..12).map(|i| format!("PLAYER{}#{:04}", (b'A' + i) as char, 1000 + i as u32 * 7)).collect();
+        let without: Vec<String> = all.iter().skip(1).cloned().collect();
+        let b = Board { rows: all.iter().enumerate().map(|(i, id)| row(i as u32 + 1, id, "", 1)).collect(), ..Default::default() };
+        let shown = |now: &[String], earlier: &[Vec<String>], nameless| {
+            reading(now, still_count(earlier, nameless), 12, &b, &HashMap::new(), "", "ranked", false, None).panel.unwrap()["players"].as_array().unwrap().len()
+        };
+        // missing once: maybe only not read, so he stays and it looks again
+        assert_eq!(shown(&without, std::slice::from_ref(&all), 0), 12);
+        assert!(somebody_missing(&without, Some(&all)) && !somebody_missing(&all, Some(&without)) && !somebody_missing(&all, None));
+        // missing twice, with a name in every row: he left
+        assert_eq!(shown(&without, &[all.clone(), without.clone()], 0), 11);
+        // a row without a name: that may be him
+        assert_eq!(shown(&without, &[all.clone(), without.clone()], 1), 12);
     }
     #[test]
     fn the_real_german_windows_reading() {
