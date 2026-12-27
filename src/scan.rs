@@ -231,7 +231,7 @@ fn still_count(earlier: &[Vec<String>], nameless: usize) -> &[Vec<String>] {
 /// Somebody from the last reading is not in this one: he left, or this reading missed him.
 fn somebody_missing(now: &[String], last: Option<&Vec<String>>) -> bool {
     let ids = embark_ids(now);
-    last.is_some_and(|l| embark_ids(l).iter().any(|(n, _)| !ids.iter().any(|(m, _)| same_name(m, n))))
+    last.is_some_and(|l| embark_ids(l).iter().any(|(n, x)| !ids.iter().any(|(m, y)| same_name(m, n) && (x.starts_with(y.as_str()) || y.starts_with(x.as_str())))))
 }
 
 /// Same name, or one misread letter in a name of 6 letters or more (same length: text recognition swaps letters,
