@@ -9,3 +9,5 @@ FINALS DATA for PC (Rust, Windows + Linux). Public, MIT. Read README.md first.
 - No emoji or symbol glyphs in any UI text. Outside text (names, server answers) only as plain text (textContent).
 - The app must never touch the game: no injection, no memory reading, no input hooks. Keep the anti-cheat table in README.md true.
 - The app's settings UI is part of the FINALS DATA site (`site/pages.js`, viewAppSettings), not of this repo.
+- Before every release with changes to overlay.rs, wry, GTK or WebKit: `gh workflow run arch-check.yml` (the pop-ups with the newest WebKit of Arch, two
+  minutes). It must say ok. Kian's PC is newer than the Ubuntu here: 1.15.0 showed nothing there for hours (2026-12-27).
