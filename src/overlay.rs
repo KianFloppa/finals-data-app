@@ -162,7 +162,11 @@ pub fn create(
         use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt as _, WebViewExt as _};
         use wry::WebViewExtUnix as _;
         if let Some(settings) = v.webview().settings() {
-            settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+            #[cfg(debug_assertions)]
+            let how = if std::env::var_os("FD_CARD").is_some() { HardwareAccelerationPolicy::Always } else { HardwareAccelerationPolicy::Never };
+            #[cfg(not(debug_assertions))]
+            let how = HardwareAccelerationPolicy::Never;
+            settings.set_hardware_acceleration_policy(how);
         }
         v
     };

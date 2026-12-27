@@ -1,0 +1,18 @@
+# The pop-ups with the newest WebKit of Arch Linux, the one FloppaOS has (tools/arch-check.sh). By hand, and on the branch overlay-check
+name: Arch check
+on:
+  workflow_dispatch:
+  push: {branches: [overlay-check]}
+permissions: {contents: read}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev >/dev/null && cargo build --quiet
+      - run: mkdir out && docker run --rm --privileged -v "$PWD:/r" -v "$PWD/out:/out" archlinux:base bash /r/tools/arch-check.sh /r/target/debug/FinalsData
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with: {name: pictures, path: out}
