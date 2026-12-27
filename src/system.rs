@@ -323,7 +323,7 @@ mod imp {
     /// Only written when missing or when the file was moved; nothing outside the user's own folders.
     pub fn menu_entry() {
         let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
-        let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
+        let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
         let Ok(exe) = std::env::current_exe() else { return };
         let icon = data.join("icons/hicolor/256x256/apps").join(format!("{ICON}.png"));
         let entry = data.join("applications/finals-data.desktop");
