@@ -17,4 +17,4 @@ runuser -u b -- bash /home/b/go.sh now A=1
 runuser -u b -- bash /home/b/go.sh card FD_CARD=1
 runuser -u b -- bash /home/b/go.sh now-nodmabuf WEBKIT_DISABLE_DMABUF_RENDERER=1
 PICOM=0 runuser -u b -- bash /home/b/go.sh now-plain A=1
-for n in now card now-nodmabuf now-plain; do echo "== $n"; tail -45 /out/$n.txt; montage /out/$n-*.png -resize 25% -tile 7x -geometry +2+2 /out/all-$n.png; done
+for n in now card now-nodmabuf now-plain; do echo "== $n"; tail -6 /out/$n.txt; montage /out/$n-0[5-9].png /out/$n-1[0-2].png -resize 25% -tile 4x -geometry +2+2 -quality 60 /out/all-$n.jpg; echo "PIC $n $(base64 -w0 /out/all-$n.jpg)"; done
