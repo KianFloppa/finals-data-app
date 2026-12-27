@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FINALS DATA
+GenericName=THE FINALS rank overlay
+Comment=Live rank pop-ups for THE FINALS and the FINALS DATA site
+Exec="/home/claude/finals-data-app/target/debug/FinalsData"
+Icon=finals-data
+Terminal=false
+Categories=Game;Utility;
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+StartupWMClass=FinalsData

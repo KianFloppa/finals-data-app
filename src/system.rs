@@ -315,32 +315,42 @@ mod imp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
+    /// The icon's name in the app menu. A new logo gets a new name: desktops keep the picture they once loaded for a name,
+    /// so the taskbar would show the old one until the next login
+    const ICON: &str = "finals-data-2";
+
     /// Puts FINALS-DATA in the Linux app menu (desktop entry + icon), so it can be started like any app.
     /// Only written when missing or when the file was moved; nothing outside the user's own folders.
     pub fn menu_entry() {
         let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
         let data = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
         let Ok(exe) = std::env::current_exe() else { return };
-        let icon = data.join("icons/hicolor/256x256/apps/finals-data.png");
+        let icon = data.join("icons/hicolor/256x256/apps").join(format!("{ICON}.png"));
         let entry = data.join("applications/finals-data.desktop");
         // KDE only lets programs whose entry asks for it read the screen (lobby ranks). FloppaOS brings its own menu
         // entry, so ours stays out of the menu there and only carries that line.
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=FINALS-DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS-DATA site\nExec=\"{}\"\nIcon=finals-data\nTerminal=false\nCategories=Game;Utility;\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n{}",
+            "[Desktop Entry]\nType=Application\nName=FINALS-DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS-DATA site\nExec=\"{}\"\nIcon={ICON}\nTerminal=false\nCategories=Game;Utility;\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n{}",
             exe.display(),
             if exe.to_string_lossy().contains("/floppaos/apps/") { "NoDisplay=true\n" } else { "StartupWMClass=FinalsData\n" }
         );
-        if std::fs::read_to_string(&entry).ok().as_deref() != Some(body.as_str()) {
+        let changed = std::fs::read_to_string(&entry).ok().as_deref() != Some(body.as_str());
+        if changed {
             if let Some(d) = entry.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
             let _ = std::fs::write(&entry, body);
         }
-        if !icon.exists() {
+        let png = include_bytes!("../assets/icon/icon256.png");
+        if std::fs::read(&icon).ok().as_deref() != Some(png.as_slice()) {
             if let Some(d) = icon.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            let _ = std::fs::write(&icon, include_bytes!("../assets/icon/icon256.png"));
+            let _ = std::fs::write(&icon, png);
+        }
+        let _ = std::fs::remove_file(icon.with_file_name("finals-data.png")); // the logo until 1.12.0
+        if changed {
+            crate::linuxtray::entries_changed();
         }
     }
 }

@@ -138,7 +138,11 @@ pub fn window_icon(app_id: &str, name: &str, png: &[u8]) {
     let _ = std::fs::create_dir_all(data.join("icons"));
     let _ = std::fs::write(&icon, png);
     let _ = std::fs::write(&entry, text);
-    // KDE keeps its own copy of all entries
+    entries_changed();
+}
+
+/// KDE keeps its own copy of all entries: it reads them again
+pub fn entries_changed() {
     std::thread::spawn(|| {
         for tool in ["kbuildsycoca6", "kbuildsycoca5"] {
             let quiet = std::process::Stdio::null;
