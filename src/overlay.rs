@@ -157,18 +157,9 @@ pub fn create(
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
-        let v = builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?;
-        // drawn by the processor: a few lines of text need no graphics card, and its memory and time belong to the game
-        use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt as _, WebViewExt as _};
-        use wry::WebViewExtUnix as _;
-        if let Some(settings) = v.webview().settings() {
-            #[cfg(debug_assertions)]
-            let how = if std::env::var_os("FD_CARD").is_some() { HardwareAccelerationPolicy::Always } else { HardwareAccelerationPolicy::Never };
-            #[cfg(not(debug_assertions))]
-            let how = HardwareAccelerationPolicy::Never;
-            settings.set_hardware_acceleration_policy(how);
-        }
-        v
+        // The page draws the way WebKit wants it. Never HardwareAccelerationPolicy::Never here: with WebKitGTK 2.54 a see-through page then
+        // stays empty (1.15.0, tools/arch-check.sh shows it)
+        builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
     };
     let o = Overlay { kind, window, webview, visible: false };
     o.load_custom_sounds();
