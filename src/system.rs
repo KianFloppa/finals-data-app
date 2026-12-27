@@ -301,7 +301,7 @@ mod imp {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let body = format!(
-                "[Desktop Entry]\nType=Application\nName=FINALS DATA\nComment=THE FINALS rank overlay\nExec=\"{}\" --tray\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName=FINALS-DATA\nComment=THE FINALS rank overlay\nExec=\"{}\" --tray\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
                 exe.display()
             );
             std::fs::write(&file, body).map_err(|e| e.to_string())
@@ -315,7 +315,7 @@ mod imp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
-    /// Puts FINALS DATA in the Linux app menu (desktop entry + icon), so it can be started like any app.
+    /// Puts FINALS-DATA in the Linux app menu (desktop entry + icon), so it can be started like any app.
     /// Only written when missing or when the file was moved; nothing outside the user's own folders.
     pub fn menu_entry() {
         let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else { return };
@@ -326,7 +326,7 @@ mod imp {
         // KDE only lets programs whose entry asks for it read the screen (lobby ranks). FloppaOS brings its own menu
         // entry, so ours stays out of the menu there and only carries that line.
         let body = format!(
-            "[Desktop Entry]\nType=Application\nName=FINALS DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS DATA site\nExec=\"{}\"\nIcon=finals-data\nTerminal=false\nCategories=Game;Utility;\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n{}",
+            "[Desktop Entry]\nType=Application\nName=FINALS-DATA\nGenericName=THE FINALS rank overlay\nComment=Live rank pop-ups for THE FINALS and the FINALS-DATA site\nExec=\"{}\"\nIcon=finals-data\nTerminal=false\nCategories=Game;Utility;\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n{}",
             exe.display(),
             if exe.to_string_lossy().contains("/floppaos/apps/") { "NoDisplay=true\n" } else { "StartupWMClass=FinalsData\n" }
         );

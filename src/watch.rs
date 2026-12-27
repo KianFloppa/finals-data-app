@@ -36,8 +36,8 @@ pub enum Out {
 /// The newest ranked board, shared with the scoreboard reader so it never downloads it twice.
 pub type RankedCache = Arc<Mutex<Option<Arc<Board>>>>;
 
-const REFRESH: u64 = 15 * 60; // Embark rebuilds its pages about this often (seconds); used when FINALS DATA can't be reached
-/// FINALS DATA's own record of when Embark really updated each board (its Worker checks every board around the
+const REFRESH: u64 = 15 * 60; // Embark rebuilds its pages about this often (seconds); used when FINALS-DATA can't be reached
+/// FINALS-DATA's own record of when Embark really updated each board (its Worker checks every board around the
 /// expected update and compares every row). Embark's page time changes every few minutes, but the numbers about once
 /// an hour, so the app asks this small list every 2 minutes and downloads a board from Embark only when it has new
 /// numbers (plus one safety look every 30 minutes). Without an answer the old 15-minute rhythm is used.
@@ -181,7 +181,7 @@ pub struct Watcher {
     change_id: u64,
     last_change: Value,
     ruby_cut: Option<i64>,
-    /// per board: (when Embark's numbers last changed, when the next update is expected), both ms; from FINALS DATA
+    /// per board: (when Embark's numbers last changed, when the next update is expected), both ms; from FINALS-DATA
     known: HashMap<String, (u64, Option<u64>)>,
     known_at: Option<Instant>,
     known_ok: bool,
@@ -292,7 +292,7 @@ impl Watcher {
                             lines.push("Lobby ranks is on: hold Tab on the scoreboard".into());
                         }
                         lines.extend(crate::game_settings::start_line());
-                        (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"THE FINALS detected",
+                        (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS-DATA","big":"","side":"THE FINALS detected",
                             "lines":lines,"league":"","sound":""})));
                     }
                     for t in self.boards.values_mut() {
@@ -352,7 +352,7 @@ impl Watcher {
         }
     }
 
-    /// Asks FINALS DATA which boards Embark has updated; a board with newer numbers than ours is read right away.
+    /// Asks FINALS-DATA which boards Embark has updated; a board with newer numbers than ours is read right away.
     fn ask_worker(&mut self) {
         self.known_at = Some(Instant::now());
         let list = crate::net::get_text_within(WORKER_BOARDS, Duration::from_secs(8))
@@ -360,7 +360,7 @@ impl Watcher {
             .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok());
         let Some(list) = list else {
             if self.known_ok {
-                crate::log::log("FINALS DATA update times not reachable: back to checking Embark every 15 minutes");
+                crate::log::log("FINALS-DATA update times not reachable: back to checking Embark every 15 minutes");
             }
             self.known_ok = false;
             return;
@@ -373,7 +373,7 @@ impl Watcher {
         let now = Instant::now();
         for (slug, t) in self.boards.iter_mut() {
             if let Some((at, _)) = self.known.get(slug) {
-                // FINALS DATA saw a page from after ours with other numbers: Embark has an update for us
+                // FINALS-DATA saw a page from after ours with other numbers: Embark has an update for us
                 if t.updated != 0 && *at > t.updated && t.next > now {
                     t.next = now;
                 }
@@ -490,7 +490,7 @@ impl Watcher {
             t.name = r.name.clone();
             t.plat = [r.steam.clone(), r.psn.clone(), r.xbox.clone(), r.club.clone()];
         }
-        // when to read again: with FINALS DATA's update times, when it says Embark has new numbers (asked every
+        // when to read again: with FINALS-DATA's update times, when it says Embark has new numbers (asked every
         // 2 minutes) or after 30 minutes at the latest; without them, just after Embark's next page rebuild
         t.next = if new.is_none() && old.is_none() {
             Instant::now() + RECHECK_MISSING
@@ -620,7 +620,7 @@ impl Watcher {
             } else {
                 format!("{} is not in the top 10,000 of any board right now", self.s.player)
             };
-            (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"","lines":[msg],"league":"","sound":""})));
+            (self.out)(Out::Toast(json!({"cls":"info","kicker":"FINALS-DATA","big":"","side":"","lines":[msg],"league":"","sound":""})));
             return;
         }
         let main = list[0];

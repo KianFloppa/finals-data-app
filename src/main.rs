@@ -1,4 +1,4 @@
-//! FINALS DATA for PC (Windows and Linux).
+//! FINALS-DATA for PC (Windows and Linux).
 //!
 //! The main window IS the website (https://finals-data.app): nothing is rebuilt, every site
 //! update shows up in the app at once. App-only parts (the overlay settings on /app/) are written in the
@@ -234,6 +234,8 @@ struct App {
     hotkey_tried: String,
     /// Last automatic ping test for the server status page (ping.rs, "Help the server status page").
     last_share: Option<std::time::Instant>,
+    /// the last quiet "is running" in the game, or when the game was found
+    reminded: Option<std::time::Instant>,
 }
 
 fn icon(size: u32) -> Option<Icon> {
@@ -307,7 +309,7 @@ impl App {
             return;
         }
         let builder = WindowBuilder::new()
-            .with_title(format!("FINALS DATA {} {}", if cfg!(target_os = "linux") { "Linux Edition" } else { "for PC" }, update::VERSION))
+            .with_title(format!("FINALS-DATA {} {}", if cfg!(target_os = "linux") { "Linux Edition" } else { "for PC" }, update::VERSION))
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0 * overlay::desktop_scale(), 860.0 * overlay::desktop_scale()))
             .with_min_inner_size(tao::dpi::LogicalSize::new(400.0, 480.0))
             .with_window_icon(icon(64))
@@ -369,7 +371,7 @@ impl App {
         }
         if self.over.is_none() {
             let b = WindowBuilder::new()
-                .with_title("FINALS DATA over the game")
+                .with_title("FINALS-DATA over the game")
                 .with_decorations(false)
                 .with_always_on_top(true)
                 .with_visible(false)
@@ -508,7 +510,7 @@ impl App {
                 let s = Settings { paused: true, pause_until: watch::now_s() + 3600, ..self.s.clone() };
                 self.apply(s);
                 self.unpause_timer();
-                self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Pop-ups paused",
+                self.toast(target, &json!({"cls":"info","kicker":"FINALS-DATA","big":"","side":"Pop-ups paused",
                     "lines":["Pop-ups are paused for 1 hour, then they turn back on by themselves"],"league":"","sound":""}));
             }
             TrayAction::Servers => self.open_main(target, "/servers/"),
@@ -637,7 +639,7 @@ impl App {
             lines.push(u.notes.clone());
         }
         lines.push(if self.s.auto_update { "Installs by itself when the app window and the game are closed, or click Update in the tray menu" } else { "Click Update in the tray menu or in the app's settings to install it" }.to_string());
-        self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":format!("Version {} is ready", u.version),
+        self.toast(target, &json!({"cls":"info","kicker":"FINALS-DATA UPDATE","big":"","side":format!("Version {} is ready", u.version),
             "lines":lines,"league":"","sound":""}));
     }
 
@@ -661,7 +663,7 @@ impl App {
         self.push_state();
         if let Err(e) = update::install(&u, &self.args, self.main.is_none()) {
             self.update_msg = format!("The update did not work: {e}");
-            self.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":"The update did not work",
+            self.toast(target, &json!({"cls":"info","kicker":"FINALS-DATA UPDATE","big":"","side":"The update did not work",
                 "lines":[e, "Try again from the tray menu, or download the app again from the site"],"league":"","sound":""}));
             self.push_state();
         }
@@ -1010,6 +1012,7 @@ fn main() {
         announce_later: false,
         game_running: false,
         last_share: None,
+        reminded: None,
         hotkeys: None,
         hotkeys_on: vec![],
         hotkey_tried: String::new(),
@@ -1019,7 +1022,7 @@ fn main() {
         *cf = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
-                log::log(format!("FINALS DATA {} started", update::VERSION));
+                log::log(format!("FINALS-DATA {} started", update::VERSION));
                 app.tray = make_tray(app.s.paused, &app.proxy);
                 // a 1-hour pause from before a restart: end it now if it is over, else wake up when it is
                 if app.s.paused && app.s.pause_until > 0 {
@@ -1053,7 +1056,7 @@ fn main() {
                         if !notes.is_empty() {
                             lines.push(notes);
                         }
-                        app.toast(target, &json!({"cls":"up","kicker":"FINALS DATA UPDATED","big":"","side":format!("Now on version {ver}"),
+                        app.toast(target, &json!({"cls":"up","kicker":"FINALS-DATA UPDATED","big":"","side":format!("Now on version {ver}"),
                             "lines":lines,"league":"","sound":""}));
                     }
                 if !start_hidden || app.tray.is_none() {
@@ -1138,6 +1141,17 @@ fn main() {
                     app.start_ping(true);
                 }
                 app.game_running = running;
+                // the quiet sign of life, only while the game is in front
+                if !running {
+                    app.reminded = None;
+                } else if app.reminded.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_secs(app.s.remind_min as u64 * 60)
+                    && app.s.remind && !app.s.paused
+                    && system::game_pid().is_some_and(system::game_in_front)
+                {
+                    app.reminded = Some(std::time::Instant::now());
+                    let more = if app.s.scanner { "Hold Tab for lobby ranks" } else { "" };
+                    app.toast(target, &json!({"cls": "mini", "kicker": "", "big": "", "side": "FINALS-DATA is running", "lines": if more.is_empty() { vec![] } else { vec![more] }, "league": "", "sound": ""}));
+                }
                 app.status = st;
                 app.push_state();
                 if closed_now {
@@ -1210,13 +1224,13 @@ fn main() {
                             t.set_update(format!("Version {}: up to date", update::VERSION));
                         }
                         app.update_msg = format!("You have the newest version ({}).", update::VERSION);
-                        app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA","big":"","side":"Up to date",
+                        app.toast(target, &json!({"cls":"info","kicker":"FINALS-DATA","big":"","side":"Up to date",
                             "lines":[format!("You have the newest version, {}", update::VERSION)],"league":"","sound":""}));
                     }
                     Err(e) => {
                         log::log(format!("update check failed: {e}"));
                         app.update_msg = format!("Could not check for updates: {e}");
-                        app.toast(target, &json!({"cls":"info","kicker":"FINALS DATA UPDATE","big":"","side":"Could not check for updates",
+                        app.toast(target, &json!({"cls":"info","kicker":"FINALS-DATA UPDATE","big":"","side":"Could not check for updates",
                             "lines":[e],"league":"","sound":""}));
                     }
                 }
@@ -1284,7 +1298,7 @@ fn start_game() {
 fn tray_items(t: &TrayState) -> Vec<(traymenu::Item, TrayAction)> {
     let it = |label: String, line_above: bool, a: TrayAction| (traymenu::Item { label, line_above }, a);
     vec![
-        it("Open FINALS DATA".into(), false, TrayAction::Open),
+        it("Open FINALS-DATA".into(), false, TrayAction::Open),
         it("Start THE FINALS".into(), false, TrayAction::Play),
         it("Overlay settings".into(), false, TrayAction::Settings),
         it("Show my rank now".into(), false, TrayAction::ShowRank),
@@ -1302,9 +1316,9 @@ fn tray_items(t: &TrayState) -> Vec<(traymenu::Item, TrayAction)> {
 /// The tray icon's text: the version, and whether pop-ups are paused (easy to miss otherwise).
 fn tray_tip(paused: bool) -> String {
     if paused {
-        format!("FINALS DATA {}: pop-ups paused", update::VERSION)
+        format!("FINALS-DATA {}: pop-ups paused", update::VERSION)
     } else {
-        format!("FINALS DATA {}", update::VERSION)
+        format!("FINALS-DATA {}", update::VERSION)
     }
 }
 

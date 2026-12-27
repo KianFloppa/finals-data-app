@@ -1,10 +1,10 @@
-# FINALS DATA for PC
+# FINALS-DATA for PC
 
 A free app for **Windows and Linux** that puts ranks right over THE FINALS. Hold your scoreboard key and a small panel
 shows where everyone in your lobby ranks, in the mode you play or their best other mode (lobby ranks, off by default).
 A few minutes after each match a pop-up shows your own new rank, how many places you moved, your score change and
 promotions, with a sound you pick. One OBS link puts the same pop-ups on stream at the same second. The app window is the
-[FINALS DATA](https://finals-data.app) site itself, so leaderboards, weapons and your profile are in the same app.
+[FINALS-DATA](https://finals-data.app) site itself, so leaderboards, weapons and your profile are in the same app.
 Written in Rust.
 
 **Download: https://finals-data.app/app/** (one file, no installer, updates by itself if you allow it)
@@ -18,7 +18,7 @@ Written in Rust.
 - **Your rank when the game starts**, and a **session summary** when it closes (score and rank change on every board).
 - **9 sounds** (separate ones for climbs and drops) or **your own sound file** (mp3, ogg, wav), volume, position
   (5 spots), size and how long a pop-up stays. Every section has a Reset button, plus "reset all" (keeps your player).
-- **The whole FINALS DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
+- **The whole FINALS-DATA site** in the window, always the newest version, with the overlay settings on its PC App page.
   "This is me" on a player page also sets the name the overlay watches.
 - **Game settings tab:** THE FINALS' own menu settings (window mode, resolution, frame rate limit, VSync, Anti-Lag 2,
   the upscaler and its quality, every quality setting, RTX Global Illumination, mouse smoothing and more) and a Comp preset, in its settings file, GameUserSettings.ini. A backup before every save,
@@ -28,7 +28,7 @@ Written in Rust.
   Upscaler names change between versions of the game, so only known words and words the game itself wrote are offered
   (`words.txt` next to the backups). Linux with an AMD card: the page explains how to check FSR 4; the app never changes
   Steam or Proton itself, on FloppaOS it opens FloppaOS's AMD graphics page.
-- **Stream overlay for OBS:** the app serves the FINALS DATA site's own overlay on `http://127.0.0.1:47392/overlay/w/` (this
+- **Stream overlay for OBS:** the app serves the FINALS-DATA site's own overlay on `http://127.0.0.1:47392/overlay/w/` (this
   computer only): rank card, session numbers (since the app started, or "start a new session"), a rank-change banner with
   your pop-up sound, a goal bar (next league, Ruby cut-off, or an RS goal) and a ticker through every mode. Build the link at
   https://finals-data.app/overlay/ (the page works without the app too, then it reads the public API every 2 min).
@@ -64,6 +64,8 @@ Written in Rust.
   turns pop-ups back on by itself (also after a restart).
 - **"THE FINALS detected" pop-up** when the game starts (also says whether lobby ranks is on, and whether the game settings
   are as you saved them).
+- **A quiet sign of life (1.12.0):** every 15 minutes in the game a tiny see-through "FINALS-DATA is running" for 3 seconds, without a sound.
+  The time can be changed (5 to 120 minutes), and it can be switched off.
 - **Keybinds (1.8.0):** the Game settings tab lists the keys you changed in THE FINALS and saves them under names (Light, Heavy, ...),
   to switch between them or to get them back after a reset. The app only copies the game's whole key file
   (`EmbarkSaveGameClientKeyBindings.sav`), never single keys, only while the game is closed, with a backup and Undo.
@@ -107,7 +109,7 @@ Written in Rust.
 
 Embark publishes the top 10,000 of every THE FINALS leaderboard at `id.embark.games/the-finals/leaderboards`. Embark
 rebuilds those pages every few minutes, but the numbers on them change much less often: most boards about once an hour,
-right after the full hour (measured 2026-12-14). Since 1.0.20 the app asks FINALS DATA's small update list
+right after the full hour (measured 2026-12-14). Since 1.0.20 the app asks FINALS-DATA's small update list
 (`/v1/boards`, a few KB, every 2 minutes while it watches) when Embark really updated each board, and downloads a board
 (about 0.5 MB) only when it has new numbers, plus one safety look every 30 minutes. Older copies that another Embark
 server still serves are skipped, so a rank never jumps back. Without the list the app reads each board right after
@@ -133,7 +135,7 @@ The pop-up is a separate, see-through, always-on-top window. It never takes focu
 The app over the game (1.10.0) is a normal window that does take the focus, only when you press its key; closing it brings the window from
 before back to the front (`SetForegroundWindow`, what Alt+Tab does).
 
-| What cheats do | FINALS DATA for PC |
+| What cheats do | FINALS-DATA for PC |
 |---|---|
 | Inject a DLL into the game | No |
 | Read or write game memory | No |
@@ -217,7 +219,7 @@ clamped. Links to other sites open in your normal browser.
 The code is MIT licensed (see `LICENSE`). Not covered by it:
 
 - `assets/leagues/`: THE FINALS league icons, which belong to Embark Studios. They are used here only to show leagues, as on
-  the FINALS DATA site.
+  the FINALS-DATA site.
 - `assets/sounds/`: Android Open Source Project notification sounds, Apache License 2.0 (see `assets/sounds/CREDITS.md`).
 - `assets/fonts/`: Inter and Barlow Condensed, SIL Open Font License (license files next to them).
 - The ping test's probe format and its first endpoint list come from FinalsPing (https://github.com/thba7/FinalsPing),

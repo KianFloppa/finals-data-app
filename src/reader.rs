@@ -491,6 +491,25 @@ mod tests {
         }
     }
 
+    /// With a contract the whole scoreboard stands somewhere else: here the middle of the screen goes right through the names
+    #[test]
+    fn reads_a_scoreboard_that_moved() {
+        let (part, pw, ph) = picture(include_bytes!("../tools/reader/board.pgm"));
+        let (w, h) = (2432, 700);
+        for x in [300, 1080, 1700, 1080] {
+            let mut px = vec![40u8; w * h * 4];
+            for (y, line) in part.chunks_exact(pw * 4).enumerate() {
+                px[((y + 200) * w + x) * 4..][..pw * 4].copy_from_slice(line);
+            }
+            assert!(ph + 200 < h);
+            let ids = embark_ids(&crate::scan::read_board(&px, w, h, 1440));
+            for id in ["moh4mm3d#3133", "Hyperion#6397", "1998FPS#4216"] {
+                let (n, d) = id.split_once('#').unwrap();
+                assert!(ids.iter().any(|(a, b)| *a == crate::scan::norm(n) && b == d), "{id} at {x} not in {ids:?}");
+            }
+        }
+    }
+
     /// Any picture is fine, also a tiny, empty or odd one
     #[test]
     fn never_stops_the_app() {
@@ -518,10 +537,12 @@ mod tests {
         for (k, ids) in truth.iter().enumerate() {
             let (px, w, h) = picture(&std::fs::read(dir.join(format!("b{k}.ppm"))).unwrap());
             let (x0, y0, cw, ch) = crate::scan::crop(w as i32, h as i32);
-            let part: Vec<u8> = px.chunks_exact(w * 4).skip(y0 as usize).take(ch as usize).flat_map(|l| &l[x0 as usize * 4..][..cw as usize / 2 * 4]).copied().collect();
-            let rows = rows_from_words(&Reader::get().words(&part, cw as usize / 2, ch as usize, h as f32));
+            let part: Vec<u8> = px.chunks_exact(w * 4).skip(y0 as usize).take(ch as usize).flat_map(|l| &l[x0 as usize * 4..][..cw as usize * 4]).copied().collect();
+            let rows = crate::scan::read_board(&part, cw as usize, ch as usize, h);
             let known: Vec<crate::embark::Row> = ids.iter().enumerate().map(|(i, n)| crate::embark::Row { rank: i as u32 + 1, name: n.clone(), ..Default::default() }).collect();
-            hit += crate::scan::match_lines(&rows, &known, "").players.len();
+            let n = crate::scan::match_lines(&rows, &known, "").players.len();
+            println!("b{k}: {n} of {}", ids.len());
+            hit += n;
             all += ids.len();
         }
         println!("{hit} of {all} players, {} ms each", t.elapsed().as_millis() / truth.len() as u128);

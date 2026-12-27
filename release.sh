@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds FINALS DATA for PC (Windows + Linux) and puts the files with version.json into the FINALS DATA
+# Builds FINALS-DATA for PC (Windows + Linux) and puts the files with version.json into the FINALS-DATA
 # site's app folder (default ../thefinals-data/site/app, or set OUT=...), which Cloudflare Pages serves at
 # https://finals-data.app/app/.
 # Every installed copy updates itself from there (never while THE FINALS is running).

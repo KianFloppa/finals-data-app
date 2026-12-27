@@ -104,7 +104,7 @@ pub fn create(
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> Result<Overlay, String> {
     let mut wb = WindowBuilder::new()
-        .with_title(if kind == Kind::Toast { "FINALS DATA overlay" } else { "FINALS DATA scoreboard" })
+        .with_title(if kind == Kind::Toast { "FINALS-DATA overlay" } else { "FINALS-DATA scoreboard" })
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)

@@ -1,7 +1,7 @@
 [package]
 name = "finals-data"
-version = "1.11.1"
-description = "FINALS DATA for PC: the FINALS DATA site as an app, with a live rank overlay for THE FINALS"
+version = "1.12.0"
+description = "FINALS-DATA for PC: the FINALS-DATA site as an app, with a live rank overlay for THE FINALS"
 authors = ["KianFloppa"]
 license = "MIT"
 repository = "https://github.com/KianFloppa/finals-data-app"

@@ -2,7 +2,7 @@
 //!
 //! - `/state.json`: what the overlay shows (rank, session numbers, the last rank change), from the rank watcher.
 //! - `/overlay/...`, `/fonts/...`, `/img/leagues/...`: the overlay page itself; `/data/board-stats.json`: every
-//!   board's cut-offs for the goal bar (1.0.18). It is the FINALS DATA site's own
+//!   board's cut-offs for the goal bar (1.0.18). It is the FINALS-DATA site's own
 //!   overlay (site/overlay/w/), fetched from finals-data.app and kept in memory and on disk, so the app
 //!   reuses the site's code and keeps working offline. On 127.0.0.1 the page reads /state.json instead of the API.
 //!
@@ -110,7 +110,7 @@ fn popups_page() -> &'static [u8] {
         crate::overlay::html()
             .replacen("default-src 'none';", "default-src 'none'; connect-src 'self';", 1)
             .replacen("media-src data:", "media-src data: 'self'", 1)
-            .replacen("<head><meta charset=\"utf-8\">", "<head><meta charset=\"utf-8\"><title>FINALS DATA pop-ups</title>", 1)
+            .replacen("<head><meta charset=\"utf-8\">", "<head><meta charset=\"utf-8\"><title>FINALS-DATA pop-ups</title>", 1)
             .replacen("</body>", &format!("<script>{}</script></body>", include_str!("../assets/popups-bridge.js")), 1)
             .into_bytes()
     })
@@ -124,7 +124,7 @@ pub fn start(state: StreamShared, settings: Arc<Mutex<Settings>>) {
             let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
             for c in l.incoming().flatten() {
                 if !settings.lock().unwrap().stream {
-                    let _ = respond(&c, 503, "text/plain", b"The stream overlay is switched off in the FINALS DATA app.");
+                    let _ = respond(&c, 503, "text/plain", b"The stream overlay is switched off in the FINALS-DATA app.");
                     continue;
                 }
                 let (st, ca, se) = (state.clone(), cache.clone(), settings.clone());

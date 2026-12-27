@@ -59,6 +59,9 @@ pub struct Settings {
     pub notify_update: bool,
     /// Pop-up as soon as THE FINALS is detected.
     pub detect_toast: bool,
+    /// 1.12.0: every so many minutes in the game a tiny see-through "is running" for 3 seconds, without a sound
+    pub remind: bool,
+    pub remind_min: u32,
     /// Stream overlay for OBS, served by the app on this computer only (127.0.0.1).
     pub stream: bool,
     /// Ctrl+Shift+F9 shows your rank as a pop-up, also in game (a normal system hotkey, no keyboard hook).
@@ -118,6 +121,8 @@ impl Default for Settings {
             update_asked: false,
             notify_update: true,
             detect_toast: true,
+            remind: true,
+            remind_min: 15,
             stream: true,
             hotkey: true,
             hotkey_keys: "Ctrl+Shift+F9".into(),
@@ -181,6 +186,7 @@ impl Settings {
             self.aim_keys = d.aim_keys.clone();
         }
         self.volume = self.volume.min(100);
+        self.remind_min = self.remind_min.clamp(5, 120);
         self.corner = pick(&self.corner, CORNERS, &d.corner);
         self.scale = self.scale.clamp(60, 200);
         self.seconds = self.seconds.clamp(3, 30);

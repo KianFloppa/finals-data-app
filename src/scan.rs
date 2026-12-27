@@ -71,8 +71,9 @@ pub fn rows_from_words(words: &[(f32, f32, f32, f32, String)]) -> Vec<String> {
     let mut rows: Vec<(f32, f32, Vec<&(f32, f32, f32, f32, String)>)> = vec![]; // (center, height, pieces)
     for w in ws {
         let c = w.1 + w.3 / 2.0;
-        match rows.last_mut() {
-            Some((rc, rh, pieces)) if (c - *rc).abs() <= 0.5 * rh.max(w.3) => {
+        // a big title beside the scoreboard (a contract) is no part of its rows, and must not cut one in two
+        match rows.iter_mut().rev().take(4).find(|(rc, rh, _)| (c - *rc).abs() <= 0.5 * rh.max(w.3) && rh.max(w.3) < 1.7 * rh.min(w.3)) {
+            Some((rc, rh, pieces)) => {
                 pieces.push(w);
                 *rc = pieces.iter().map(|p| p.1 + p.3 / 2.0).sum::<f32>() / pieces.len() as f32;
                 *rh = rh.max(w.3);
@@ -836,9 +837,9 @@ fn reading(lines: &[String], earlier: &[Vec<String>], b: &Board, st: &HashMap<St
     Reading { panel, ids: scan.ids, log }
 }
 
-/// The part of the screen the scoreboard is in: the middle, without the outer edges.
+/// The part of the screen the scoreboard is in: without the outer edges. Wide, because a contract moves it to the side.
 pub fn crop(w: i32, h: i32) -> (i32, i32, i32, i32) {
-    let (x0, y0) = (w / 10, h / 20);
+    let (x0, y0) = (w / 40, h / 20);
     (x0, y0, w - 2 * x0, h - 2 * y0)
 }
 
@@ -884,27 +885,56 @@ fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// The scoreboard's rows. The names are in the left half; the right one is only read when the left has no scoreboard in it.
+/// The scoreboard's rows
 pub fn read_screen() -> Result<Vec<String>, String> {
     let (px, w, h, screen) = board_picture()?;
-    let half = w / 2;
-    let mut rows = read_columns(&px, w, h, screen, 0, half, 1.0);
-    if embark_ids(&rows).len() < 4 {
-        rows.extend(read_columns(&px, w, h, screen, half, w, 1.0));
+    Ok(read_board(&px, w, h, screen))
+}
+
+/// Where the names stood last time, in thousandths of the picture's width: usually left of the middle
+static NAMES: Mutex<(usize, usize)> = Mutex::new(USUAL);
+const USUAL: (usize, usize) = (79, 500);
+
+/// Only the part with the names is read. With a contract on the screen the whole scoreboard stands somewhere else, and that part ends
+/// in the middle of the names: then the whole width is read in one piece, and the next time the right part at once.
+pub fn read_board(px: &[u8], w: usize, h: usize, screen: usize) -> Vec<String> {
+    let (from, to) = *NAMES.lock().unwrap();
+    let (from, to) = (w * from / 1000, w * to / 1000);
+    let words = words_in(px, w, h, screen, from, to, 1.0);
+    let rows = rows_from_words(&words);
+    let found = embark_ids(&rows).len();
+    // a name that touches the edge is probably cut off there
+    let edge = h as f32 * 0.012;
+    let cut = words.iter().filter(|x| x.0 < edge || x.0 + x.2 > (to - from) as f32 - edge).count();
+    if found >= 8 && cut < 2 {
+        return rows;
     }
-    Ok(rows)
+    let all = words_in(px, w, h, screen, 0, w, 1.0);
+    let wide = rows_from_words(&all);
+    if embark_ids(&wide).len() < found.max(1) {
+        return rows;
+    }
+    // the middle one of all words with a "#" is in the name column
+    let mut at: Vec<f32> = all.iter().filter(|x| x.4.contains('#')).map(|x| x.0).collect();
+    at.sort_by(f32::total_cmp);
+    if at.len() >= 4 {
+        let left = (at[at.len() / 2] / w as f32 * 1000.0) as usize;
+        *NAMES.lock().unwrap() = if (USUAL.0 + 90..USUAL.1 - 170).contains(&left) { USUAL } else { (left.saturating_sub(150), (left + 230).min(1000)) };
+    }
+    wide
 }
 
 /// A second look at the name column only, with more detail, for rows whose name was not found the first time.
 fn read_names_closer() -> Result<Vec<String>, String> {
     let (px, w, h, screen) = board_picture()?;
-    Ok(read_columns(&px, w, h, screen, 0, w * 45 / 100, 1.35))
+    let (from, to) = *NAMES.lock().unwrap();
+    Ok(rows_from_words(&words_in(&px, w, h, screen, w * from / 1000, w * to / 1000, 1.35)))
 }
 
-/// The rows in the columns `from` to `to` of the picture, with our own reader (reader.rs)
-fn read_columns(px: &[u8], w: usize, h: usize, screen: usize, from: usize, to: usize, detail: f32) -> Vec<String> {
+/// The words in the columns `from` to `to` of the picture, with our own reader (reader.rs)
+fn words_in(px: &[u8], w: usize, h: usize, screen: usize, from: usize, to: usize, detail: f32) -> Vec<crate::reader::Word> {
     let part: Vec<u8> = px.chunks_exact(w * 4).flat_map(|line| &line[from * 4..to * 4]).copied().collect();
-    rows_from_words(&crate::reader::Reader::get().words(&part, to - from, h, screen as f32 / detail))
+    crate::reader::Reader::get().words(&part, to - from, h, screen as f32 / detail)
 }
 
 /// The middle of the screen with its size, and how high the whole screen is

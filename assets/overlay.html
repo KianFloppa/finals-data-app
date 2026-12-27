@@ -17,6 +17,14 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
   background: rgba(15, 15, 18, .93); border: 1px solid #2c2c35; border-left: 5px solid var(--c); border-radius: 12px;
   padding: 13px 18px 13px 14px; box-shadow: 0 10px 28px rgba(0, 0, 0, .5); animation: tin .45s cubic-bezier(.2, .9, .25, 1.15) both; }
 .toast.up { --c: #3ddc84; } .toast.down { --c: #ff5c6c; } .toast.info { --c: #ff3b4e; }
+/* the quiet "is running": small, see-through, no box to speak of */
+.toast.mini { width: auto; padding: 6px 11px; gap: 8px; border: 0; border-radius: 9px; background: rgba(15, 15, 18, .45); box-shadow: none; opacity: .62; animation: soft .5s ease-out both; }
+.toast.mini .kick { display: none; } .toast.mini .side { font: 600 12.5px/1.2 I, sans-serif; color: #f2f2f4; text-transform: none; }
+.toast.mini .ln { font-size: 11px; font-weight: 400; margin-top: 1px; }
+.toast.mini::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #3ddc84; flex: none; }
+#wrap .toast.mini.out { animation: softout .5s ease-in forwards; }
+@keyframes soft { from { opacity: 0; } to { opacity: .62; } }
+@keyframes softout { from { opacity: .62; } to { opacity: 0; } }
 .toast.out { animation: tout .35s ease-in forwards; }
 #wrap.top-left .toast, #wrap.bottom-left .toast { animation-name: tinl; }
 #wrap.top-left .toast.out, #wrap.bottom-left .toast.out { animation-name: toutl; }
@@ -103,10 +111,10 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
     toast: function (t, o) {
       wrap.className = o.corner || "top-right";
       document.body.style.zoom = (o.scale || 100) / 100;
-      var box = el("div", "toast glow " + (t.cls || "info"));
+      var mini = t.cls === "mini", box = el("div", "toast " + (mini ? "" : "glow ") + (t.cls || "info"));
       if (t.league && L[t.league]) { var img = el("img", "lg pop"); img.src = L[t.league]; img.alt = ""; box.appendChild(img); }
       var tx = el("div", "txt");
-      tx.appendChild(el("div", "kick", t.kicker || "FINALS DATA"));
+      tx.appendChild(el("div", "kick", t.kicker || "FINALS-DATA"));
       if (t.big || t.side) {
         var row = el("div", "row");
         if (t.big) { var b = el("div", "big", t.big); row.appendChild(b); var to = Number(String(t.big).replace(/[^0-9]/g, "")); if (t.from && to) countUp(b, t.from, to); }
@@ -126,7 +134,7 @@ body { font: 600 14px/1.35 I, system-ui, sans-serif; color: #f2f2f4; }
       setTimeout(function () {
         box.classList.add("out");
         setTimeout(function () { if (box.parentNode) { box.parentNode.removeChild(box); live--; } idle(); }, 380);
-      }, Math.max(3, o.seconds || 7) * 1000);
+      }, mini ? 3000 : Math.max(3, o.seconds || 7) * 1000);
     },
     // p: {players:[{name, rank, league, leagueName, score, club, me, more}], read, note}; o: {side, scale, seconds}
     panel: function (p, o) {
