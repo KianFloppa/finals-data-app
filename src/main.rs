@@ -973,6 +973,7 @@ fn main() {
                 loop {
                     // switched off: not even a look
                     if sh.lock().is_ok_and(|s| s.auto_update)
+                        && system::game_pid().is_none() // nothing goes out during a game, a new version would wait anyway
                         && let Ok(u) = update::check()
                     {
                         let _ = p.send_event(UserEvent::Update(u, first));
