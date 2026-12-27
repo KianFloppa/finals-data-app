@@ -70,14 +70,13 @@ fn add9<const F: bool>(dst: &mut [f32], r: [&[f32]; 3], g: usize, k: &[f32]) {
     }
 }
 
-/// The outputs `first..` of one layer, as many as fit in `out`. Line by line, so the numbers stay in the processor's fastest memory.
+/// One layer. Line by line, so the numbers stay in the processor's fastest memory.
 /// `x` already has its border (see `conv`).
 #[inline(always)]
-fn conv_any<const F: bool>(x: &Map, c: &Conv, stride: usize, gap: usize, first: usize, out: &mut [f32], oh: usize, ow: usize) {
+fn conv_any<const F: bool>(x: &Map, c: &Conv, stride: usize, gap: usize, out: &mut [f32], oh: usize, ow: usize) {
     let alone = c.ins == 1 && x.c > 1;
     let mut line = vec![0.0f32; ow];
     for (o, plane) in out.chunks_exact_mut(oh * ow).enumerate() {
-        let o = o + first;
         for (y, dst) in plane.chunks_exact_mut(ow).enumerate() {
             dst.fill(c.bias[o]);
             for i in 0..c.ins {
@@ -111,22 +110,89 @@ fn conv_any<const F: bool>(x: &Map, c: &Conv, stride: usize, gap: usize, first: 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn conv_avx(x: &Map, c: &Conv, stride: usize, gap: usize, first: usize, out: &mut [f32], oh: usize, ow: usize) {
-    conv_any::<true>(x, c, stride, gap, first, out, oh, ow)
+unsafe fn conv_avx(x: &Map, c: &Conv, stride: usize, gap: usize, out: &mut [f32], oh: usize, ow: usize) {
+    conv_any::<true>(x, c, stride, gap, out, oh, ow)
 }
 
-fn conv_part(x: &Map, c: &Conv, stride: usize, gap: usize, first: usize, out: &mut [f32], oh: usize, ow: usize) {
+/// Every layer that mixes its inputs, which is nearly all of the work. 48 pixels at once stay in the processor's registers until every
+/// input was added, and the lines they need lie next to each other in its fastest memory (with a stride of 2: first every second pixel,
+/// then the others, sorted once for all outputs). The same numbers as `conv_any`, several times faster.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn conv_fast(x: &Map, c: &Conv, stride: usize, gap: usize, out: &mut [f32], oh: usize, ow: usize) {
+    use std::arch::x86_64::*;
+    const N: usize = 48;
+    assert!(x.c == c.ins && x.v.len() == x.c * x.h * x.w && (stride == 1 || stride == 2 && gap == 1));
+    // a narrow line gets a few pixels too many, which are thrown away
+    let wide = ow.max(N);
+    let half = x.w.div_ceil(2).max(wide + c.kw / 2);
+    let line = if stride == 1 { x.w.max(wide + gap * (c.kw - 1)) } else { 2 * half };
+    let mut near = vec![0.0f32; c.ins * c.kh * line];
+    let mut spare = vec![0.0f32; if ow < N { N } else { 0 }];
+    let from: Vec<usize> = (0..c.ins * c.kh * c.kw).map(|t| {
+        let (l, kx) = (t / c.kw, t % c.kw);
+        l * line + if stride == 1 { gap * kx } else { kx / 2 + if kx % 2 == 1 { half } else { 0 } }
+    }).collect();
+    assert!(from.iter().all(|f| f + wide <= near.len()) && c.w.len() >= out.len() / (oh * ow) * from.len());
+    for y in 0..oh {
+        for (l, to) in near.chunks_exact_mut(line).enumerate() {
+            let row = &x.v[((l / c.kh) * x.h + y * stride + gap * (l % c.kh)) * x.w..][..x.w];
+            if stride == 1 {
+                to[..x.w].copy_from_slice(row);
+            } else {
+                let (even, odd) = to.split_at_mut(half);
+                for ((p, e), o) in row.chunks_exact(2).zip(even).zip(odd) {
+                    (*e, *o) = (p[0], p[1]);
+                }
+                if x.w % 2 == 1 {
+                    to[x.w / 2] = row[x.w - 1];
+                }
+            }
+        }
+        let mut at = 0;
+        loop {
+            for (o, plane) in out.chunks_exact_mut(oh * ow).enumerate() {
+                let mut sum = [_mm256_set1_ps(c.bias[o]); N / 8];
+                for (k, f) in c.w[o * from.len()..][..from.len()].iter().zip(&from) {
+                    let k = _mm256_set1_ps(*k);
+                    for (j, s) in sum.iter_mut().enumerate() {
+                        // SAFETY: at + N is at most `wide`, and every f + wide is inside `near` (checked above)
+                        *s = _mm256_fmadd_ps(k, unsafe { _mm256_loadu_ps(near.as_ptr().add(f + at + 8 * j)) }, *s);
+                    }
+                }
+                let to = if ow < N { &mut spare[..] } else { &mut plane[y * ow + at..][..N] };
+                for (j, s) in sum.iter().enumerate() {
+                    // SAFETY: `to` has N numbers, j is below N / 8
+                    unsafe { _mm256_storeu_ps(to.as_mut_ptr().add(8 * j), *s) };
+                }
+                if ow < N {
+                    plane[y * ow..][..ow].copy_from_slice(&spare[..ow]);
+                }
+            }
+            if at + N >= wide {
+                break;
+            }
+            at = (at + N).min(wide - N); // the last ones may be done twice
+        }
+    }
+}
+
+fn conv_part(x: &Map, c: &Conv, stride: usize, gap: usize, out: &mut [f32], oh: usize, ow: usize) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        if x.c == c.ins && (stride == 1 || stride == 2 && gap == 1) {
+            // SAFETY: only called when the processor has both
+            return unsafe { conv_fast(x, c, stride, gap, out, oh, ow) };
+        }
         // SAFETY: only called when the processor has both
-        return unsafe { conv_avx(x, c, stride, gap, first, out, oh, ow) };
+        return unsafe { conv_avx(x, c, stride, gap, out, oh, ow) };
     }
-    conv_any::<false>(x, c, stride, gap, first, out, oh, ow)
+    conv_any::<false>(x, c, stride, gap, out, oh, ow)
 }
 
-/// How many threads read at the same time: half of the processor, at most 6, so a game keeps the rest
+/// How many threads read the letters. Few on purpose: the game needs the processor more, and nobody notices 50 ms on the panel
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).clamp(1, 6))
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2))
 }
 
 /// The picture with an empty border around it
@@ -145,18 +211,7 @@ fn conv(x: &Map, c: &Conv, stride: usize, pad: (usize, usize), gap: usize) -> Ma
     let x = if pad == (0, 0) { x } else { bordered = border(x, pad); &bordered };
     let (oh, ow) = ((x.h - gap * (c.kh - 1) - 1) / stride + 1, (x.w - gap * (c.kw - 1) - 1) / stride + 1);
     let mut out = Map::new(c.out, oh, ow);
-    // a whole screen: the outputs are shared out; a single line of text is faster on its own
-    let n = if oh * ow > 20_000 { threads().min(c.out) } else { 1 };
-    if n == 1 {
-        conv_part(x, c, stride, gap, 0, &mut out.v, oh, ow);
-        return out;
-    }
-    let each = c.out.div_ceil(n);
-    std::thread::scope(|s| {
-        for (i, part) in out.v.chunks_mut(each * oh * ow).enumerate() {
-            s.spawn(move || conv_part(x, c, stride, gap, i * each, part, oh, ow));
-        }
-    });
+    conv_part(x, c, stride, gap, &mut out.v, oh, ow);
     out
 }
 
@@ -190,9 +245,17 @@ fn up_and_join(x: &Map, like: &Map) -> Map {
     let mut o = Map::new(x.c + like.c, like.h, like.w);
     for c in 0..x.c {
         for y in 0..o.h {
-            let row = &x.v[(c * x.h + y * x.h / o.h) * x.w..][..x.w];
-            for i in 0..o.w {
-                o.v[(c * o.h + y) * o.w + i] = row[i * x.w / o.w];
+            let (from, to) = (y * x.h / o.h, (c * o.h + y) * o.w);
+            if y > 0 && from == (y - 1) * x.h / o.h {
+                o.v.copy_within(to - o.w..to, to); // the same line once more
+                continue;
+            }
+            let row = &x.v[(c * x.h + from) * x.w..][..x.w];
+            let to = &mut o.v[to..][..o.w];
+            if to.len() == 2 * x.w {
+                to.chunks_exact_mut(2).zip(row).for_each(|(t, v)| t.fill(*v));
+            } else {
+                to.iter_mut().enumerate().for_each(|(i, t)| *t = row[i * x.w / like.w]);
             }
         }
     }
@@ -265,7 +328,7 @@ fn cut(x: &Map, (x0, y0, x1, y1): (f32, f32, f32, f32), w: usize, h: usize) -> M
 }
 
 /// The box around a line can be a little off: when the letters are not clear, it is tried a bit higher and lower
-const TRIES: [(f32, f32); 5] = [(0.08, 0.08), (0.2, 0.2), (0.0, 0.3), (0.3, 0.0), (-0.05, -0.05)];
+const TRIES: [(f32, f32); 3] = [(0.08, 0.08), (-0.05, -0.05), (0.0, 0.3)];
 const SURE: f32 = 0.9;
 
 impl Reader {
@@ -431,6 +494,7 @@ impl Reader {
             let jobs: Vec<_> = (0..threads())
                 .map(|_| {
                     s.spawn(|| {
+                        crate::system::step_back();
                         let mut mine = vec![];
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -448,7 +512,9 @@ impl Reader {
                                 if got.1 > best.1 {
                                     best = got;
                                 }
-                                if best.1 > SURE {
+                                // the team's name or a single letter: nobody is looked up with it, so once is enough
+                                let name = best.0.len() > 2 && (best.0.contains(|c: char| c == '#' || c.is_ascii_digit()) || !best.0.contains(' '));
+                                if best.1 > SURE || !name {
                                     break;
                                 }
                             }
@@ -478,6 +544,27 @@ mod tests {
         let size: Vec<usize> = String::from_utf8_lossy(head[1]).split(' ').map(|x| x.parse().unwrap()).collect();
         let n = if head[0] == b"P5" { 1 } else { 3 };
         (head[3].chunks_exact(n).flat_map(|p| [p[n - 1], p[n / 2], p[0], 255]).collect(), size[0], size[1])
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_fast_way_gives_the_same_numbers() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let some = |n: usize| -> Vec<f32> { (0..n).map(|i| ((i * 7919 + 13) % 1009) as f32 / 300.0 - 1.6).collect() };
+        for (ins, outs, oh, ow, gap, stride, kh, kw) in [(2, 3, 5, 48, 1, 1, 3, 3), (5, 4, 7, 61, 1, 1, 3, 3), (3, 2, 9, 97, 2, 1, 3, 3), (4, 1, 6, 150, 4, 1, 3, 3),
+            (2, 3, 5, 60, 1, 2, 3, 3), (2, 3, 5, 7, 1, 2, 3, 3), (6, 2, 1, 5, 1, 1, 4, 1), (6, 5, 1, 90, 1, 1, 1, 1), (3, 2, 4, 1, 1, 1, 3, 3)] {
+            for odd in [0, 1] {
+                let (h, w) = ((oh - 1) * stride + gap * (kh - 1) + 1, (ow - 1) * stride + gap * (kw - 1) + 1 + odd * (stride - 1));
+                let x = Map { v: some(ins * h * w), ..Map::new(ins, h, w) };
+                let c = Conv { out: outs, ins, kh, kw, w: some(outs * ins * kh * kw), bias: some(outs) };
+                let (mut a, mut b) = (vec![0.0; outs * oh * ow], vec![9.0; outs * oh * ow]);
+                conv_any::<false>(&x, &c, stride, gap, &mut a, oh, ow);
+                unsafe { conv_fast(&x, &c, stride, gap, &mut b, oh, ow) };
+                assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3), "{ins} {outs} {oh} {ow} {gap} {stride} {kh} {kw} {odd}");
+            }
+        }
     }
 
     #[test]
@@ -524,6 +611,32 @@ mod tests {
             }
         }
         assert!(r.words(&[0; 10], 100, 100, 1080.0).is_empty());
+    }
+
+    /// How long one reading takes, by part: cargo test --release how_long -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn how_long() {
+        let (part, pw, _) = picture(include_bytes!("../tools/reader/board.pgm"));
+        let (w, h) = (1024, 1296);
+        let mut px = vec![40u8; w * h * 4];
+        for (y, line) in part.chunks_exact(pw * 4).enumerate() {
+            for at in [100, 500, 900] {
+                px[((y + at) * w + 200) * 4..][..pw * 4].copy_from_slice(line);
+            }
+        }
+        let r = Reader::get();
+        r.words(&px, w, h, 1440.0);
+        let t = std::time::Instant::now();
+        let n = (0..5).map(|_| r.words(&px, w, h, 1440.0).len()).max();
+        println!("one reading: {} ms, {n:?} words", t.elapsed().as_millis() / 5);
+        let full = two(&px, w, h);
+        let t = std::time::Instant::now();
+        let small = cut(&full, (0.0, 0.0, w as f32, h as f32), 768, 968);
+        println!("smaller: {} ms", t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let n = r.pieces(&small).len();
+        println!("finding {n} pieces: {} ms", t.elapsed().as_millis());
     }
 
     /// BENCH=folder cargo test --release bench_reader -- --ignored --nocapture

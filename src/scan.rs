@@ -5,7 +5,8 @@
 //! (our own reader, reader.rs) and looks the names up in the ranked board the
 //! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
 //! itself, only the picture on the screen, like a screenshot tool.
-//! Cost: one screen picture and about 0.1-0.3 s of text recognition per Tab press, on a background thread.
+//! Cost: one screen picture per Tab press and about 0.1 s of text recognition, on one or two threads that only get what the game leaves.
+//! A picture that shows the same names as the one before is not read again.
 
 use crate::embark::{self, Board, Row};
 use crate::settings::Settings;
@@ -618,6 +619,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     let mut last_panel: Option<(Instant, std::time::SystemTime, Value)> = None;
     // the last readings of this match: a name read once stays, even if the next reading misses it
     let mut earlier: Vec<(Instant, std::time::SystemTime, Vec<String>)> = vec![];
+    // the letters in the picture that was read last, and what they said
+    let mut last_read: Option<(Vec<u8>, Vec<String>)> = None;
     loop {
         let (on, me, lobby_board, lobby_best, live) = {
             let s = settings.lock().unwrap();
@@ -700,7 +703,15 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                 own.as_ref().map(|(_, b)| b.clone())
             });
             let started = Instant::now();
-            match (board, read_screen()) {
+            // still the same names (while Tab is held): the last reading counts again
+            let picture = Seen::take();
+            let seen_now = picture.as_ref().map(|p| p.letters()).unwrap_or_default();
+            let same = more && last_read.as_ref().is_some_and(|(l, _)| same_letters(l, &seen_now));
+            let rows = picture.as_ref().map_err(|e| e.clone()).map(|p| match &last_read {
+                Some((_, rows)) if same => rows.clone(),
+                _ => p.rows(),
+            });
+            match (board, rows) {
                 (None, _) => {
                     crate::log::log("lobby ranks: could not load the ranked board");
                     out(ScanOut::Note("Could not load the ranked board".into()))
@@ -723,7 +734,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                     let mut nameless = skipped;
                     let mut found = look(&lines, nameless);
                     let mut log_line = format!("{} rows, {}", lines.len(), found.log);
-                    if found.panel.is_some() && skipped > 0 {
+                    if found.panel.is_some() && skipped > 0 && !same {
                         if let Some(p) = &found.panel {
                             if pressed {
                                 out(ScanOut::Panel(p.clone()));
@@ -731,7 +742,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                             }
                         }
                         let t = Instant::now();
-                        match read_names_closer() {
+                        match picture.as_ref().map(|p| p.names_closer()) {
                             Ok(more) if !more.is_empty() => {
                                 let before = found.ids;
                                 lines.push("--- the name column again, bigger ---".into());
@@ -745,9 +756,14 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                         }
                     }
                     let fresh = lines.clone();
+                    if !same {
+                        last_read = found.panel.is_some().then(|| (seen_now, fresh.clone()));
+                    }
                     // the last reading's text, only on this computer, replaced every time: shows exactly what was read
-                    let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
-                    crate::log::log(format!("lobby ranks: {log_line}, {} ms", started.elapsed().as_millis()));
+                    if !same {
+                        let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
+                        crate::log::log(format!("lobby ranks: {log_line}, {} ms", started.elapsed().as_millis()));
+                    }
                     match found.panel {
                         Some(panel) => {
                             tries = 5; // done for this press
@@ -914,10 +930,53 @@ fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// The scoreboard's rows
+/// The scoreboard's rows (for trying it out from the command line)
 pub fn read_screen() -> Result<Vec<String>, String> {
-    let (px, w, h, screen) = board_picture()?;
-    Ok(read_board(&px, w, h, screen))
+    Seen::take().map(|p| p.rows())
+}
+
+/// One picture of the scoreboard, for everything one reading needs
+struct Seen { px: Vec<u8>, w: usize, h: usize, screen: usize }
+impl Seen {
+    fn take() -> Result<Seen, String> {
+        let (px, w, h, screen) = board_picture()?;
+        Ok(Seen { px, w, h, screen })
+    }
+    fn rows(&self) -> Vec<String> {
+        behind_the_game(|| read_board(&self.px, self.w, self.h, self.screen))
+    }
+    /// A second look at the name column only, with more detail, for rows whose name was not found the first time
+    fn names_closer(&self) -> Vec<String> {
+        let (from, to) = *NAMES.lock().unwrap();
+        behind_the_game(|| rows_from_words(&words_in(&self.px, self.w, self.h, self.screen, self.w * from / 1000, self.w * to / 1000, 1.35)))
+    }
+    /// The white letters in the name column as a small map: only when these change it is worth reading again
+    fn letters(&self) -> Vec<u8> {
+        let (from, to) = *NAMES.lock().unwrap();
+        let mut out = vec![];
+        for line in self.px.chunks_exact(self.w * 4).step_by(3) {
+            out.extend(line[self.w * from / 1000 * 4..self.w * to / 1000 * 4].chunks_exact(4).step_by(3).map(|p| u8::from(p[0].min(p[1]).min(p[2]) > 180)));
+        }
+        out
+    }
+}
+
+/// On a thread of its own that only runs when the game has nothing to do on that core
+fn behind_the_game<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let job = s.spawn(|| {
+            crate::system::step_back();
+            work()
+        });
+        job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// The same names at the same places? A few letters more or less are fine, a row that came or went is not: one name is far more
+/// than a hundredth of all letters
+fn same_letters(a: &[u8], b: &[u8]) -> bool {
+    let on = a.iter().map(|v| *v as usize).sum::<usize>();
+    a.len() == b.len() && on > 200 && a.iter().zip(b).filter(|(a, b)| a != b).count() * 100 <= on
 }
 
 /// Where the names stood last time, in thousandths of the picture's width: usually left of the middle
@@ -953,13 +1012,6 @@ pub fn read_board(px: &[u8], w: usize, h: usize, screen: usize) -> Vec<String> {
     wide
 }
 
-/// A second look at the name column only, with more detail, for rows whose name was not found the first time.
-fn read_names_closer() -> Result<Vec<String>, String> {
-    let (px, w, h, screen) = board_picture()?;
-    let (from, to) = *NAMES.lock().unwrap();
-    Ok(rows_from_words(&words_in(&px, w, h, screen, w * from / 1000, w * to / 1000, 1.35)))
-}
-
 /// The words in the columns `from` to `to` of the picture, with our own reader (reader.rs)
 fn words_in(px: &[u8], w: usize, h: usize, screen: usize, from: usize, to: usize, detail: f32) -> Vec<crate::reader::Word> {
     let part: Vec<u8> = px.chunks_exact(w * 4).flat_map(|line| &line[from * 4..to * 4]).copied().collect();
@@ -990,10 +1042,18 @@ fn board_picture() -> Result<(Vec<u8>, usize, usize, usize), String> {
 
 #[cfg(target_os = "linux")]
 fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
+    // one connection for all pictures
+    static BUS: std::sync::OnceLock<zbus::blocking::Connection> = std::sync::OnceLock::new();
     use std::io::Read as _;
     use zbus::zvariant::{Fd, OwnedValue, Value};
     let err = |e: zbus::Error| e.to_string();
-    let conn = zbus::blocking::Connection::session().map_err(err)?;
+    let conn = match BUS.get() {
+        Some(c) => c,
+        None => {
+            let c = zbus::blocking::Connection::session().map_err(err)?;
+            BUS.get_or_init(|| c)
+        }
+    };
     let (mut read, write) = std::io::pipe().map_err(|e| e.to_string())?;
     // read on its own thread, so a picture larger than the pipe never stalls
     let reader = std::thread::spawn(move || {
@@ -1012,7 +1072,12 @@ fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
     let num = |k: &str| info.get(k).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| format!("no {k} in the answer"));
     let (w, h, stride, format) = (num("width")? as usize, num("height")? as usize, num("stride")? as usize, num("format")?);
     let raw = reader.join().map_err(|_| "reading the picture failed")?.map_err(|e| e.to_string())?;
-    Ok((bgra(&raw, w, h, stride, format)?, w as i32, h as i32))
+    if w < 40 || h < 40 || stride < w * 4 || raw.len() < stride * (h - 1) + w * 4 {
+        return Err("the picture is incomplete".into());
+    }
+    // only the part that is needed
+    let (x0, y0, cw, ch) = crop(w as i32, h as i32);
+    Ok((bgra(&raw[y0 as usize * stride + x0 as usize * 4..], cw as usize, ch as usize, stride, format)?, cw, ch))
 }
 
 /// Pixels in one of Qt's 32-bit picture formats as BGRA without padding.
@@ -1026,10 +1091,10 @@ fn bgra(raw: &[u8], w: usize, h: usize, stride: usize, format: u32) -> Result<Ve
     if w == 0 || h == 0 || stride < w * 4 || raw.len() < stride * (h - 1) + w * 4 {
         return Err("the picture is incomplete".into());
     }
-    let mut out = Vec::with_capacity(w * h * 4);
-    for line in raw.chunks(stride).take(h) {
-        for c in line[..w * 4].chunks_exact(4) {
-            out.extend_from_slice(&if swap { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] });
+    let mut out = vec![255u8; w * h * 4];
+    for (line, to) in raw.chunks(stride).zip(out.chunks_exact_mut(w * 4)) {
+        for (c, t) in line[..w * 4].chunks_exact(4).zip(to.chunks_exact_mut(4)) {
+            (t[0], t[1], t[2]) = if swap { (c[2], c[1], c[0]) } else { (c[0], c[1], c[2]) };
         }
     }
     Ok(out)
@@ -1042,17 +1107,10 @@ fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
     use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         // only the game's own window, so our pop-ups are never in it
-        let (px, w, h) = grab_kwin().map_err(|e| {
+        return grab_kwin().map_err(|e| {
             crate::log::log(format!("lobby ranks: no picture from KWin: {e}"));
             "Lobby ranks can't read the screen on this desktop (it works on KDE Plasma and X11)".to_string()
-        })?;
-        let (x0, y0, cw, ch) = crop(w, h);
-        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
-        for y in y0..y0 + ch {
-            let a = ((y * w + x0) * 4) as usize;
-            out.extend_from_slice(&px[a..a + (cw * 4) as usize]);
-        }
-        return Ok((out, cw, ch));
+        });
     }
     let (c, screen) = crate::system::x11_conn().ok_or("The scoreboard reader needs X11 or KDE Plasma")?;
     let root = &c.setup().roots[*screen];
@@ -1328,6 +1386,20 @@ mod tests {
         assert_eq!(ue_key_to_vk("F5"), Some(0x74));
         assert_eq!(ue_key_to_vk("ThumbMouseButton2"), Some(0x06));
         assert_eq!(ue_key_to_vk("Gamepad_FaceButton_Bottom"), None);
+    }
+
+    #[test]
+    fn the_same_names_are_not_read_again() {
+        let mut a = vec![0u8; 300 * 100];
+        for y in 0..12 {
+            (0..90).for_each(|i| a[y * 8 * 300 + i * 2] = 1);
+        }
+        let mut ping = a.clone();
+        (0..8).for_each(|i| ping[i * 2] = 0);
+        assert!(same_letters(&a, &a) && same_letters(&a, &ping));
+        let mut left = a.clone();
+        left[..300].fill(0);
+        assert!(!same_letters(&a, &left) && !same_letters(&a, &a[1..]) && !same_letters(&[0; 900], &[0; 900]));
     }
 
     #[test]

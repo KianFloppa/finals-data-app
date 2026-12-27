@@ -12,6 +12,43 @@ pub fn is_game_exe(name: &str) -> bool {
     n == "discovery.exe" || (n.starts_with("discovery-") && n.ends_with(".exe") && n.len() <= 28)
 }
 
+/// This thread only gets the processor time that everybody else leaves: for work nobody must notice in the game. It can't be undone,
+/// so it is only for threads that end after their work.
+pub fn step_back() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn sched_setscheduler(pid: i32, policy: i32, param: *const i32) -> i32;
+        }
+        // SCHED_IDLE; it has no priorities, so the parameter is one 0
+        unsafe { sched_setscheduler(0, 5, &0) };
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+}
+
+/// OBS or Floppa Studio by the name of its program (Linux cuts names at 15 letters)
+fn is_streaming_app(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    ["obs", "obs64.exe", "obs32.exe", "floppastudio.exe", "floppa-studio", "streamlabs obs.exe"].contains(&n.as_str())
+}
+
+/// Somebody plays or streams: nothing starts by itself then, no look for updates and no download. Asked for by hand it still works.
+pub fn playing_or_streaming() -> bool {
+    if game_pid().is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    return imp::processes().iter().any(|(_, n)| is_streaming_app(n));
+    #[cfg(not(windows))]
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+        e.file_name().as_encoded_bytes()[0].is_ascii_digit() && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| is_streaming_app(&c))
+    })
+}
+
 /// The launcher stays small; when both run, the game itself is the one to watch (its window is the game).
 fn is_launcher(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case("discovery.exe")
@@ -29,7 +66,7 @@ mod imp {
     use windows::core::{HSTRING, PCWSTR, w};
 
     /// Every running program: (process id, file name). About a millisecond.
-    fn processes() -> Vec<(u32, String)> {
+    pub fn processes() -> Vec<(u32, String)> {
         let mut out = vec![];
         unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };

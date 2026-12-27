@@ -920,7 +920,7 @@ fn main() {
     look_for_the_new_address();
     // updates first: a new version installs before any window opens (a second or two). Slow or no internet: the app
     // opens after a few seconds anyway and tries again in the background.
-    if !just_updated && Settings::load().auto_update {
+    if !just_updated && Settings::load().auto_update && !system::playing_or_streaming() {
         match update::check_within(Duration::from_secs(4)) {
             Ok(Some(info)) => {
                 if let Err(e) = update::install(&info, &args, start_hidden) {
@@ -973,7 +973,7 @@ fn main() {
                 loop {
                     // switched off: not even a look
                     if sh.lock().is_ok_and(|s| s.auto_update)
-                        && system::game_pid().is_none() // nothing goes out during a game, a new version would wait anyway
+                        && !system::playing_or_streaming() // "Check for updates" in the settings still works then
                         && let Ok(u) = update::check()
                     {
                         let _ = p.send_event(UserEvent::Update(u, first));
