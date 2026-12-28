@@ -99,9 +99,11 @@ fn logical_size(kind: Kind, s: &Settings) -> (f64, f64) {
     }
 }
 
+/// `near`: the other pop-up window, if there is one. On Linux both then live in one web process, so the second one costs no browser and
+/// no connection to the graphics card of its own. On Windows all windows share that anyway
 pub fn create(
     target: &EventLoopWindowTarget<UserEvent>, ctx: &mut WebContext, kind: Kind, s: &Settings,
-    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>, near: Option<&WebView>,
 ) -> Result<Overlay, String> {
     let mut wb = WindowBuilder::new()
         .with_title(if kind == Kind::Toast { "FINALS-DATA overlay" } else { "FINALS-DATA scoreboard" })
@@ -152,13 +154,19 @@ pub fn create(
         builder.with_default_context_menus(false).with_browser_accelerator_keys(false)
     };
     #[cfg(not(target_os = "linux"))]
-    let webview = builder.build(&window).map_err(|e| e.to_string())?;
+    let webview = {
+        let _ = near;
+        builder.build(&window).map_err(|e| e.to_string())?
+    };
+    drawing(&webview, false);
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         // The page draws the way WebKit wants it. Never HardwareAccelerationPolicy::Never here: with WebKitGTK 2.54 a see-through page then
         // stays empty (1.15.0, tools/arch-check.sh shows it)
+        use wry::WebViewExtUnix;
+        let builder = if let Some(w) = near { builder.with_related_view(w.webview()) } else { builder };
         builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
     };
     let o = Overlay { kind, window, webview, visible: false };
@@ -371,6 +379,7 @@ impl Overlay {
             self.place(s);
         }
         self.visible = true;
+        drawing(&self.webview, true);
         if self.kind == Kind::Panel {
             PANEL_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -392,7 +401,17 @@ impl Overlay {
             PANEL_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         hide_window(&self.window);
+        drawing(&self.webview, false);
     }
+}
+
+/// Windows: a page nobody sees gives its graphics memory back, but only when it is told (WebView2 does not notice a hidden or minimized
+/// window by itself). Scripts and sound go on. Linux: WebKit sees it on its own
+pub fn drawing(w: &WebView, on: bool) {
+    #[cfg(windows)]
+    let _ = w.set_visible(on);
+    #[cfg(not(windows))]
+    let _ = (w, on);
 }
 
 /// Shows the window without taking focus away from the game and puts it above it.

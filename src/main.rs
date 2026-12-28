@@ -438,6 +438,7 @@ impl App {
             w.set_inner_size(tao::dpi::PhysicalSize::new(fw, fh));
             w.set_outer_position(tao::dpi::PhysicalPosition::new(p.x as f64 + (s.width as f64 - fw) / 2.0, p.y as f64 + (s.height as f64 - fh) / 2.0));
         }
+        overlay::drawing(&o.w.webview, true);
         system::to_front(w);
         w.set_always_on_top(true);
         let _ = o.w.webview.focus();
@@ -457,6 +458,7 @@ impl App {
         o.shown = false;
         o.since = std::time::Instant::now();
         o.w.window.set_visible(false);
+        overlay::drawing(&o.w.webview, false);
         system::give_back(o.before);
         self.over_tell();
         if !self.game_running {
@@ -702,7 +704,8 @@ impl App {
         if slot.is_some() {
             return;
         }
-        match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone()) {
+        let near = if kind == overlay::Kind::Toast { &self.panel } else { &self.toast }.as_ref().map(|o| &o.webview);
+        match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone(), near) {
             Ok(o) => {
                 log::log(format!("overlay window ready ({kind:?})"));
                 if kind == overlay::Kind::Toast { self.toast = Some(o) } else { self.panel = Some(o) }
@@ -1211,6 +1214,12 @@ fn main() {
                             }
                         }
                     });
+                }
+            }
+            // minimized (Windows reports it as a size of nothing): its graphics memory is free until it comes back
+            Event::WindowEvent { event: WindowEvent::Resized(size), window_id, .. } => {
+                if let Some(m) = app.main.as_ref().filter(|m| m.window.id() == window_id) {
+                    overlay::drawing(&m.webview, size.width > 0 && size.height > 0);
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, window_id, .. } => {
