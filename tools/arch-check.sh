@@ -5,12 +5,12 @@ pacman -Syu --noconfirm --needed webkit2gtk-4.1 libayatana-appindicator xorg-ser
 pacman -Q webkit2gtk-4.1 mesa gtk3
 useradd -m b; cp "$1" /home/b/FinalsData; chmod 755 /home/b/FinalsData; mkdir -p /out; chmod 777 /out
 cat > /home/b/go.sh <<'X'
+mem() { for p in $(pgrep -u b -f 'WebKitWebProcess|FinalsData --tray'); do echo "$(tr '\0' ' ' </proc/$p/cmdline | cut -c1-60) $(awk '/^Pss:/{print int($2/1024)" MB"}' /proc/$p/smaps_rollup)"; done | grep -v dbus-run | sed "s/^/MEM $name /"; }
 name=$1; shift; export DISPLAY=:7 HOME=/home/b/$name XDG_RUNTIME_DIR=/tmp/r-$name; mkdir -p -m 700 $HOME $XDG_RUNTIME_DIR
 Xvfb :7 -screen 0 1920x1080x24 >/dev/null 2>&1 & x=$!; sleep 1; xsetroot -solid '#335577' 2>/dev/null; openbox >/dev/null 2>&1 & sleep 1
 [ "$PICOM" = 0 ] || picom --backend xrender >/dev/null 2>&1 &
 sleep 1; env "$@" FD_DEMO=1 dbus-run-session /home/b/FinalsData --tray >/out/$name.txt 2>&1 & a=$!
-for i in $(seq 1 14); do sleep 1; import -window root -depth 8 /out/$name-$(printf %02d $i).png; done
-for p in $(pgrep -u b -f 'WebKitWebProcess|FinalsData --tray'); do echo "$(tr '\0' ' ' </proc/$p/cmdline | cut -c1-60) $(awk '/^Pss:/{print int($2/1024)" MB"}' /proc/$p/smaps_rollup)"; done | grep -v dbus-run | sed "s/^/MEM $name /"
+for i in $(seq 1 14); do sleep 1; import -window root -depth 8 /out/$name-$(printf %02d $i).png; [ $i != 9 ] || mem; done
 xwininfo -root -tree >> /out/$name.txt; ps aux | grep -i webkit | head >> /out/$name.txt; cat $HOME/.local/share/finals-data/log.txt >> /out/$name.txt
 kill $a $x; pkill -u b picom; pkill -u b openbox; pkill -u b FinalsData; sleep 1
 X
