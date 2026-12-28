@@ -158,7 +158,6 @@ pub fn create(
         let _ = near;
         builder.build(&window).map_err(|e| e.to_string())?
     };
-    drawing(&webview, false);
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
@@ -169,6 +168,7 @@ pub fn create(
         let builder = if let Some(w) = near { builder.with_related_view(w.webview()) } else { builder };
         builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
     };
+    drawing(&webview, false);
     let o = Overlay { kind, window, webview, visible: false };
     o.load_custom_sounds();
     Ok(o)
