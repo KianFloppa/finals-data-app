@@ -10,6 +10,7 @@ Xvfb :7 -screen 0 1920x1080x24 >/dev/null 2>&1 & x=$!; sleep 1; xsetroot -solid 
 [ "$PICOM" = 0 ] || picom --backend xrender >/dev/null 2>&1 &
 sleep 1; env "$@" FD_DEMO=1 dbus-run-session /home/b/FinalsData --tray >/out/$name.txt 2>&1 & a=$!
 for i in $(seq 1 14); do sleep 1; import -window root -depth 8 /out/$name-$(printf %02d $i).png; done
+for p in $(pgrep -u b -f 'WebKitWebProcess|FinalsData --tray'); do echo "$(tr '\0' ' ' </proc/$p/cmdline | cut -c1-60) $(awk '/^Pss:/{print int($2/1024)" MB"}' /proc/$p/smaps_rollup)"; done | grep -v dbus-run | sed "s/^/MEM $name /"
 xwininfo -root -tree >> /out/$name.txt; ps aux | grep -i webkit | head >> /out/$name.txt; cat $HOME/.local/share/finals-data/log.txt >> /out/$name.txt
 kill $a $x; pkill -u b picom; pkill -u b openbox; pkill -u b FinalsData; sleep 1
 X
