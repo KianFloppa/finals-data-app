@@ -311,6 +311,12 @@ impl Overlay {
         OWN_RECTS.lock().unwrap()[slot(self.kind)] = Some((x as i32, y as i32, w as i32, h as i32));
     }
 
+    /// Runs this in the page, as soon as the page is there: a window that was only just made gets its first message before its own script
+    /// has run, and the message was lost then (the panel showed nothing, found 2026-12-29)
+    fn tell(&self, js: &str) {
+        let _ = self.webview.evaluate_script(&format!("(function go(n) {{ if (window.fd) {{ {js} }} else if (n) setTimeout(go, 15, n - 1); }})(400)"));
+    }
+
     pub fn toast(&mut self, t: &Value, s: &Settings) {
         let o = json!({"corner": s.corner, "scale": s.scale, "seconds": s.seconds, "volume": s.volume,
                        "sound": s.sound, "up": s.sound_up, "down": s.sound_down});
@@ -324,7 +330,7 @@ impl Overlay {
                 page["sound"] = json!(false);
             }
         }
-        let _ = self.webview.evaluate_script(&format!("window.fd && fd.toast({t}, {page})"));
+        self.tell(&format!("fd.toast({t}, {page})"));
         crate::stream::mirror("toast", &json!({"t": t, "o": o, "screen": self.screen(s)}));
         self.show(s);
     }
@@ -333,7 +339,7 @@ impl Overlay {
     /// when); otherwise (the test button) it fades out after the pop-up time.
     pub fn panel(&mut self, p: &Value, s: &Settings, hold: bool) {
         let o = json!({"pos": s.scan_pos, "look": s.scan_look, "scale": s.scan_scale, "seconds": s.seconds.max(6), "hold": hold});
-        let _ = self.webview.evaluate_script(&format!("window.fd && fd.panel({p}, {o})"));
+        self.tell(&format!("fd.panel({p}, {o})"));
         crate::stream::mirror("panel", &json!({"p": p, "o": o, "screen": self.screen(s)}));
         self.show(s);
     }
@@ -354,7 +360,7 @@ impl Overlay {
     /// The scoreboard key was let go: fade the panel out (the window hides itself when the fade is done).
     pub fn panel_hide(&mut self) {
         if self.visible {
-            let _ = self.webview.evaluate_script("window.fd && fd.panelHide && fd.panelHide()");
+            self.tell("fd.panelHide()");
         }
         crate::stream::mirror("panelhide", &json!({}));
     }
@@ -363,7 +369,7 @@ impl Overlay {
     pub fn load_custom_sounds(&self) {
         for which in ["up", "down"] {
             let data = crate::settings::custom_sound(which).unwrap_or_default();
-            let _ = self.webview.evaluate_script(&format!("window.fd && fd.setCustom({}, {})", json!(which), json!(data)));
+            self.tell(&format!("fd.setCustom({}, {})", json!(which), json!(data)));
         }
     }
 
@@ -371,7 +377,7 @@ impl Overlay {
         if play_direct(sound, volume) {
             return;
         }
-        let _ = self.webview.evaluate_script(&format!("window.fd && fd.sound({}, {volume})", json!(sound)));
+        self.tell(&format!("fd.sound({}, {volume})", json!(sound)));
     }
 
     fn show(&mut self, s: &Settings) {
