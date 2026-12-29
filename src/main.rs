@@ -723,8 +723,7 @@ impl App {
         if slot.is_some() {
             return;
         }
-        let near = if kind == overlay::Kind::Toast { &self.panel } else { &self.toast }.as_ref().map(|o| &o.webview);
-        match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone(), near) {
+        match overlay::create(target, &mut self.ctx, kind, &self.s, self.proxy.clone()) {
             Ok(o) => {
                 log::log(format!("overlay window ready ({kind:?})"));
                 if kind == overlay::Kind::Toast { self.toast = Some(o) } else { self.panel = Some(o) }

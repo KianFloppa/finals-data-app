@@ -99,11 +99,11 @@ fn logical_size(kind: Kind, s: &Settings) -> (f64, f64) {
     }
 }
 
-/// `near`: the other pop-up window, if there is one. On Linux both then live in one web process, so the second one costs no browser and
-/// no connection to the graphics card of its own. On Windows all windows share that anyway
+/// Every window has a web process of its own on Linux. Sharing one (with_related_view) saved about 75 MB, but in every third run the second
+/// window stayed empty (tools/arch-check.sh, 2026-12-29)
 pub fn create(
     target: &EventLoopWindowTarget<UserEvent>, ctx: &mut WebContext, kind: Kind, s: &Settings,
-    proxy: tao::event_loop::EventLoopProxy<UserEvent>, near: Option<&WebView>,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> Result<Overlay, String> {
     let mut wb = WindowBuilder::new()
         .with_title(if kind == Kind::Toast { "FINALS-DATA overlay" } else { "FINALS-DATA scoreboard" })
@@ -154,18 +154,13 @@ pub fn create(
         builder.with_default_context_menus(false).with_browser_accelerator_keys(false)
     };
     #[cfg(not(target_os = "linux"))]
-    let webview = {
-        let _ = near;
-        builder.build(&window).map_err(|e| e.to_string())?
-    };
+    let webview = builder.build(&window).map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         // The page draws the way WebKit wants it. Never HardwareAccelerationPolicy::Never here: with WebKitGTK 2.54 a see-through page then
         // stays empty (1.15.0, tools/arch-check.sh shows it)
-        use wry::WebViewExtUnix;
-        let builder = if let Some(w) = near { builder.with_related_view(w.webview()) } else { builder };
         builder.build_gtk(window.default_vbox().ok_or("no gtk box")?).map_err(|e| e.to_string())?
     };
     drawing(&webview, false);
