@@ -33,19 +33,56 @@ pub fn norm(s: &str) -> String {
         .collect()
 }
 
+/// Stands before a word that has a club tag glued to it whose end was not read ("[FLOPPNAME#1234")
+const GLUED: char = '\u{1}';
+
+/// Without the club tags: "[CLUB] Name" -> "Name". A tag has at most 5 letters, and one of its brackets is often misread: then only
+/// the tag goes, never the rest of the row (the player's own row was lost like that on 4 of 5 real screens, 2026-12-29).
 fn strip_tags(line: &str) -> String {
-    // "[CLUB] Name" -> "Name"
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in line.chars() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth = (depth - 1).max(0),
-            c if depth == 0 => out.push(c),
-            _ => {}
+    let cs: Vec<char> = line.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < cs.len() {
+        match cs[i] {
+            '[' => {
+                let rest = &cs[i + 1..];
+                let end = rest.iter().take(8).position(|c| matches!(c, ']' | '[' | '#'));
+                let space = rest.iter().take(8).position(|c| c.is_whitespace());
+                out.push(' ');
+                i += 1 + match (end, space) {
+                    (Some(e), _) if rest[e] == ']' => e + 1,
+                    (_, Some(n)) => n,
+                    _ => { out.push(GLUED); 0 }
+                };
+                continue;
+            }
+            // the "[" was not read: what stands before it in this word is the tag
+            ']' => {
+                let word = out.rfind(' ').map_or(0, |n| n + 1);
+                if (1..=7).contains(&out[word..].chars().count()) { out.truncate(word) }
+                out.push(' ');
+            }
+            c => out.push(c),
         }
+        i += 1;
     }
     out.trim().to_string()
+}
+
+/// What a word before the "#" can mean: itself, without the rank score glued to its front ("25,285NAME"), and when the end of a club
+/// tag was not read, without its first 2 to 6 characters. A wrong guess does no harm: only a whole Embark ID with its number counts.
+fn guesses(word: &str) -> Vec<String> {
+    let bare = word.trim_start_matches(GLUED);
+    let mut out = vec![bare.to_string()];
+    let score = bare.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
+    if bare[..bare.len() - score.len()].contains(',') {
+        // the score has 3 digits after its comma, whatever follows them belongs to the name
+        let after: String = bare[bare.find(',').map_or(0, |n| n + 1)..].chars().skip(3).collect();
+        out.push(after);
+    }
+    if word.starts_with(GLUED) {
+        out.extend((2..=6).map(|n| bare.chars().skip(n).collect::<String>()).filter(|w| w.chars().count() >= 3));
+    }
+    out
 }
 
 /// OCR mixes digits up with letters in the #1234 part: read them back as digits.
@@ -133,9 +170,11 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
     // `numbers_ok`: a real "#" (or the "Ä" German reads) stood between, so a name of only numbers ("44#1622") counts too
     let add = |names: Vec<String>, d: String, numbers_ok: bool, out: &mut Vec<(String, String)>| {
         for name in names {
+            for name in guesses(&name) {
             let n = norm(name.trim_end_matches(is_hash));
             if n.chars().count() >= 2 && (numbers_ok || n.chars().any(|c| c.is_alphabetic())) && !out.contains(&(n.clone(), d.clone())) {
                 out.push((n, d.clone()));
+            }
             }
         }
     };
@@ -533,6 +572,8 @@ pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> (String, bool) {
 fn mode_on_screen(lines: &[String]) -> Option<&'static str> {
     let text: Vec<String> = lines.iter().filter(|l| embark_ids(std::slice::from_ref(*l)).is_empty()).map(|l| l.to_uppercase()).collect();
     let has = |w: &str| text.iter().any(|l| l.contains(w));
+    // the slanted title: "JNuLLbLA5", "JNLL bLA5" and "ULLbLA5l" on real screens
+    if text.iter().any(|l| l.replace(' ', "").contains("LLBLA")) { return Some("Blast Off") }
     [("JINGLE BLAST", "Blast Off"), ("BLAST OFF", "Blast Off"), ("TEAM DEATHMATCH", "Team Deathmatch"), ("POWER SHIFT", "PowerShift"),
      ("POWERSHIFT", "PowerShift"), ("POINT BREAK", "Point Break"), ("QUICK CASH", "Quick Cash"), ("WORLD TOUR", "World Tour")]
         .into_iter()
@@ -1218,6 +1259,20 @@ mod tests {
         assert_eq!(reading(&ids[..10], &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
         // this reading missed two, an earlier one of the match had all twelve
         assert_eq!(reading(&ids[..10], &[ids.clone()], 12, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+    }
+    #[test]
+    fn a_club_tag_with_a_misread_bracket() {
+        // how the reader wrote real rows on 2026-12-29 (other names in place of other players')
+        let me = "TTVKianFloppaYT#3972";
+        for row in ["M_[FLOPPTTVKIANFLOPPAYT#3972 P O O 1 O oo 234", "[3 [FLOPPTTVKIANFLOPPAYT#3972P 8 4 6 O oo", "M [/ 28,101[ELOPR] TTVKIANFLOPPAYT#3972#49 O O",
+            "M [ 24,942[LOPR] TTVKIANFLOPPAYT#3972 O O O", "M [ELoPP TTVKIANFLOPPAYT#3972,P", "M FLOPP] TTVKIANFLOPPAYT#3972", "L 25,285TTVKIANFLOPPAYT#3972#<39 O O"] {
+            assert!(match_lines(&[row.to_string()], &[], me).me_seen, "{row}");
+        }
+        // the score in front takes no digits away from a name that begins with one
+        assert!(match_lines(&["L 25,28544CATS#0370 O".to_string()], &[], "44Cats#0370").me_seen);
+        assert!(!match_lines(&["M [FLOPPTTVKIANFLOPPAYT#3973 P".to_string()], &[], me).me_seen);
+        assert_eq!(mode_on_screen(&["JNuLLbLA5".to_string()]), Some("Blast Off"));
+        assert_eq!(mode_on_screen(&["SCOREBOARD E A D R".to_string()]), None);
     }
     #[test]
     fn who_left_is_gone_with_the_second_reading() {

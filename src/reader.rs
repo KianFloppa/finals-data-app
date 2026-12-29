@@ -655,6 +655,8 @@ mod tests {
             let known: Vec<crate::embark::Row> = ids.iter().enumerate().map(|(i, n)| crate::embark::Row { rank: i as u32 + 1, name: n.clone(), ..Default::default() }).collect();
             let n = crate::scan::match_lines(&rows, &known, "").players.len();
             println!("b{k}: {n} of {}", ids.len());
+            if std::env::var_os("SHOW").is_some() { for r in &rows { println!("      {r}") } }
+            for i in ids.iter().filter(|i| crate::scan::match_lines(&rows, &[crate::embark::Row { rank: 1, name: i.to_string(), ..Default::default() }], "").players.is_empty()) { println!("   missed {i}") }
             hit += n;
             all += ids.len();
         }
