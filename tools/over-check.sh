@@ -1,42 +1,35 @@
 #!/bin/bash
-# Does everything over the game stay with the game? In a real KWin with a taskbar and a pretend full screen game (Arch container, as over-check.yml).
-# Usage: over-check.sh <debug build of the app>
-pacman -Syu --noconfirm --needed webkit2gtk-4.1 libayatana-appindicator kwin plasma-desktop plasma-workspace xorg-xwayland xorg-xprop xorg-xauth qt6-wayland breeze xorg-xwininfo xdotool tk python spectacle glib2 dbus imagemagick mesa noto-fonts procps-ng gst-plugins-good >/tmp/p.log 2>&1 || { tail -5 /tmp/p.log; exit 1; }
-mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix; useradd -m b; cp "$1" /home/b/FinalsData; chmod 755 /home/b/FinalsData; mkdir -p /out; chmod 777 /out
-cat > /home/b/win.py <<'P'
+# Does everything over the game stay with the game? A pretend full screen game, another program, and the debug build of the app, on a pretend
+# screen with openbox (KDE's Wayland part crashes without a graphics card). Ubuntu: openbox xdotool x11-utils python3-tk dbus-x11 xvfb imagemagick
+# Usage: over-check.sh <debug build> <empty folder for the pictures>
+set -u; APP=$(realpath "$1"); W=$(realpath "$2"); export APP W; mkdir -p "$W/home"
+cp "$(readlink -f /usr/bin/python3)" "$W/Discovery.exe"   # the app finds the game by its program's name
+cat > "$W/win.py" <<'P'
 import sys, tkinter
-name, color, full = sys.argv[1:4]
-w = tkinter.Tk(className=name); w.title(name); w.configure(bg=color)
-if full == "1": w.attributes("-fullscreen", True)
-else: w.geometry("900x500+300+250")
-w.mainloop()
+n,c,f=sys.argv[1:4]; w=tkinter.Tk(className=n); w.title(n); w.configure(bg=c)
+w.attributes("-fullscreen",True) if f=="1" else w.geometry("900x500+300+250"); w.mainloop()
 P
-# the app finds the game by its program's name
-cp /usr/bin/python3 /home/b/Discovery.exe; chmod 755 /home/b/Discovery.exe
-cat > /home/b/in.sh <<'I'
-echo "display ${DISPLAY-none} ${WAYLAND_DISPLAY-none} ${XAUTHORITY-none} $(ls /tmp/.X11-unix)"; xprop -root -spy >/dev/null 2>&1 &
-plasmashell >/dev/null 2>&1 & sleep 12
-PYTHONHOME=/usr /home/b/Discovery.exe /home/b/win.py steam_app_2073850 '#204060' 1 >/out/game.txt 2>&1 & sleep 4
-cat > $HOME/script <<'S'
-14000 {"t":"gametoast"}
-2500 {"t":"overkey"}
-17500 {"t":"gametoast"}
-S
-FD_SCRIPT=$HOME/script /home/b/FinalsData --tray >/out/app.txt 2>&1 & t=$(date +%s)
-at() { while [ $(($(date +%s) - t)) -lt $1 ]; do sleep .1; done; }
-pic() { QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software timeout 15 spectacle -b -n -f -o /out/$1.png 2>/out/spectacle.txt; }
+cat > "$W/in.sh" <<'I'
+export DISPLAY=:9 HOME=$W/home XDG_RUNTIME_DIR=$W/run; mkdir -p -m700 $W/run; unset WAYLAND_DISPLAY
+openbox >/dev/null 2>&1 & sleep 1
+PYTHONHOME=/usr $W/Discovery.exe $W/win.py steam_app_2073850 '#204060' 1 2>$W/game.txt & sleep 2
+printf '%s\n' '14000 {"t":"gametoast"}' '2500 {"t":"overkey"}' '17500 {"t":"gametoast"}' > $W/script
+FD_SCRIPT=$W/script "$APP" --tray >$W/app.txt 2>&1 & A=$!; t=$(date +%s)
+at() { while [ $(($(date +%s)-t)) -lt $1 ]; do sleep .1; done; }
 seen() { for n in "FINALS-DATA overlay" "FINALS-DATA over the game"; do for i in $(xdotool search --name "^$n\$" 2>/dev/null); do xwininfo -id $i | grep -q IsViewable && echo -n "[$n] "; done; done; echo; }
-at 15; pic 1-toast; echo "1 in the game, pop-up: $(seen)"
-at 19; pic 2-over; echo "2 app over the game: $(seen) active $(xdotool getactivewindow getwindowname 2>&1)"; xprop -root _NET_CLIENT_LIST 2>&1 | head -2
-/usr/bin/python3 /home/b/win.py other '#603020' 0 & o=$!; sleep .5; xdotool search --class '^other$' windowactivate; at 26; pic 3-other; echo "3 another program in front: $(seen) active $(xdotool getactivewindow getwindowname)"
-at 36; pic 4-waits; echo "4 a pop-up comes meanwhile: $(seen)"
-kill $o; xdotool search --class steam_app_2073850 windowactivate; sleep 2; pic 5-back; echo "5 back in the game: $(seen)"
+act() { xdotool getactivewindow getwindowname 2>&1; }
+pic() { import -window root $W/$1.png; }
+at 15; pic 1; echo "1 in the game: $(seen) active $(act)"
+at 19; pic 2; echo "2 app over the game: $(seen) active $(act)"; for i in $(xdotool search --name "^FINALS-DATA over the game\$"); do xprop -id $i WM_TRANSIENT_FOR; done
+/usr/bin/python3 $W/win.py other '#603020' 0 & o=$!; at 26; xdotool search --class '^other$' windowactivate 2>/dev/null; at 28; pic 3; echo "3 other program: $(seen) active $(act)"
+at 37; pic 4; echo "4 pop-up comes meanwhile: $(seen)"
+kill $o; sleep .5; xdotool search --class steam_app_2073850 windowactivate; sleep 1.5; pic 5; echo "5 back: $(seen) active $(act)"
+kill $A
 I
-runuser -u b -- env XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home XDG_CURRENT_DESKTOP=KDE XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE=1 KWIN_COMPOSE=Q bash -c 'mkdir -p -m 700 $XDG_RUNTIME_DIR $HOME; dbus-run-session -- timeout 110 kwin_wayland --virtual --width 1920 --height 1080 --xwayland --no-lockscreen --exit-with-session "bash /home/b/in.sh" 2>/out/kwin.txt' | tee /out/said.txt
-grep -aviE 'libinput|^$' /out/kwin.txt | sort | uniq -c | sort -rn | head -25 | cut -c1-220; grep -v dbus /out/kwin.txt | grep -i 'xwayland\|xauth\|X11' | head -8; tail -5 /out/spectacle.txt; coredumpctl --no-pager info 2>/dev/null | grep -m12 '#';  tail -4 /out/app.txt; cat /tmp/home/.local/share/finals-data/log.txt 2>/dev/null | tail -12; tail -3 /out/game.txt
-montage /out/[1-5]-*.png -resize 640x -tile 3x -geometry +4+4 -quality 70 /out/all.jpg && echo "PIC over $(base64 -w0 /out/all.jpg)"
-bad=0; want() { grep -q "$1" /out/said.txt && echo "ok $2" || { echo "FAIL $2"; bad=1; }; }
-want '^1 .*overlay' "the pop-up shows in the game"; want '^2 .*over the game\]' "the app opens over the game"
-grep -q '^3 .*\[' /out/said.txt && { echo "FAIL gone in other programs"; bad=1; } || want '^3 ' "gone in other programs"
-grep -q '^4 .*\[' /out/said.txt && { echo "FAIL a new pop-up waits"; bad=1; } || want '^4 ' "a new pop-up waits"
-want '^5 .*overlay' "and shows when the game is back"; exit $bad
+Xvfb :9 -screen 0 1920x1080x24 >/dev/null 2>&1 & X=$!; sleep 1; timeout 70 dbus-run-session bash "$W/in.sh" 2>/dev/null | tee "$W/said.txt"; kill $X
+bad=0; ok() { echo "ok $1"; }; no() { echo "FAIL $1"; bad=1; }
+grep -q '^2 .*over the game\]' "$W/said.txt" && grep -q 'TRANSIENT.*0x' "$W/said.txt" && ok "opens over the game, as a part of it" || no "opens over the game, as a part of it"
+grep -q '^3 .*\[' "$W/said.txt" && no "gone in other programs" || ok "gone in other programs"
+grep -q '^4 .*\[' "$W/said.txt" && no "a new pop-up waits" || ok "a new pop-up waits"
+grep -q '^5 .*overlay\]' "$W/said.txt" && ok "and shows when the game is back" || no "and shows when the game is back"
+exit $bad

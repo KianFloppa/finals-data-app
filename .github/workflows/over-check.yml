@@ -11,5 +11,5 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev >/dev/null && cargo build --quiet
-      - run: mkdir out && docker run --rm --privileged -v "$PWD:/r" -v "$PWD/out:/out" archlinux:base bash /r/tools/over-check.sh /r/target/debug/FinalsData
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev openbox xdotool x11-utils python3-tk dbus-x11 xvfb imagemagick >/dev/null && cargo build --quiet
+      - run: mkdir out && bash tools/over-check.sh target/debug/FinalsData out
