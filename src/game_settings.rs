@@ -93,7 +93,7 @@ fn learn(ini: &Ini) {
     for d in defs() {
         let Kind::Words(known) = d.kind else { continue };
         for i in old.iter().chain([ini]) {
-            let Some(w) = i.get(d.section, d.key).filter(|w| is_word(w)) else { continue };
+            let Some(w) = read(i, &d).filter(|w| is_word(w)) else { continue };
             if !known.iter().any(|(k, _)| k.eq_ignore_ascii_case(&w)) && !all.iter().any(|(k, v)| k == d.key && v.eq_ignore_ascii_case(&w)) {
                 all.push((d.key.to_string(), w));
             }
@@ -101,6 +101,13 @@ fn learn(ini: &Ini) {
     }
     if all.len() > before && std::fs::create_dir_all(data_dir()).is_ok() {
         let _ = std::fs::write(words_path(), all.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>());
+    }
+}
+
+/// While the game runs it saves each change of its menu at once: every word it writes is worth knowing.
+pub fn learn_now() {
+    if let Some(i) = Ini::load(&path()) {
+        learn(&i);
     }
 }
 
@@ -189,7 +196,7 @@ pub fn defs() -> Vec<Def> {
         Def { section: SG, key: "sg.LandscapeQuality", label: "Landscape", group: "Not in the game's menu", kind: Kind::Level, also: &[] },
         Def { section: EM, key: "bIdleEnergySavingEnabled", label: "Idle Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
         Def { section: EM, key: "bInactiveWindowEnergySavingEnabled", label: "Inactive Window Energy Saving", group: "Energy saving", kind: Kind::Bool, also: &[] },
-        Def { section: EM, key: PERF_OVERLAY, label: "In-Game Performance Overlay", group: "Advanced", kind: Kind::Choice(&[("Detailed", "Detailed")]), also: &[] },
+        Def { section: EM, key: PERF_OVERLAY, label: "In-Game Performance Overlay", group: "Advanced", kind: Kind::Words(&[("Detailed", "Detailed")]), also: &[] },
     ]
 }
 
@@ -578,6 +585,7 @@ pub fn state() -> Value {
 
 /// Saves the values from the settings page (only known keys, each checked against its range).
 pub fn save_values(vals: &serde_json::Map<String, Value>) -> Result<bool, String> {
+    learn_now();
     let mut ini = Ini::load(&path()).ok_or("The settings file was not found. Start THE FINALS once, then try again.")?;
     for d in defs() {
         let Some(v) = vals.get(d.key).and_then(|v| v.as_f64()) else { continue };
@@ -757,6 +765,7 @@ mod tests {
         save_values(&serde_json::from_value(json!({"@PerformanceOverlay": 0})).unwrap()).unwrap();
         let t = std::fs::read_to_string(&file).unwrap();
         assert!(t.contains("PerfOverlayMode=Detailed") && !t.contains('@'));
+        assert_eq!(find("@PerformanceOverlay").unwrap()["options"], json!(["Detailed", "Off"]), "the word the game had before is offered");
         assert_eq!(start_line().unwrap(), "Game settings: 1 is not as you saved it");
         assert_eq!(state()["values"]["@PerformanceOverlay"], json!(0.0));
         assert_eq!(state()["others"], json!([]));

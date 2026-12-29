@@ -67,8 +67,10 @@ Written in Rust.
 - **A quiet sign of life (1.12.0):** every 15 minutes in the game a tiny see-through "FINALS-DATA is running" for 3 seconds, without a sound.
   The time can be changed (5 to 120 minutes), and it can be switched off.
 - **Keybinds (1.8.0):** the Game settings tab lists the keys you changed in THE FINALS and saves them under names (Light, Heavy, ...),
-  to switch between them or to get them back after a reset. The app only copies the game's whole key file
-  (`EmbarkSaveGameClientKeyBindings.sav`), never single keys, only while the game is closed, with a backup and Undo.
+  to switch between them or to get them back after a reset. The key file
+  (`EmbarkSaveGameClientKeyBindings.sav`) is only touched while the game is closed, with a backup and Undo. Since 1.16.0 single keys can be
+  changed too, for every action whose name the game itself has written once (the app notes them), and only if the whole file is understood
+  byte for byte.
 - **The app over the game (1.10.0):** Ctrl+Shift+F10 (or keys you choose) puts the whole app over THE FINALS, the same key, Esc or a click
   on the game takes you back. **Ctrl+Shift+F11** opens 2D aim training there (https://finals-data.app/aim/) for the time in the queue. It is
   a normal window of its own that has the mouse and keyboard while it is open, like after Alt+Tab; the game gets no input from it.
@@ -144,7 +146,7 @@ before back to the front (`SetForegroundWindow`, what Alt+Tab does).
 | Open a handle to the game process | No. It only checks the process list for THE FINALS (`Discovery-e.exe` / `Discovery-d.exe`, and the `Discovery.exe` launcher), like a launcher does |
 | Watch the game's network traffic | No. To learn when a match starts and ends it reads the system's port table (which UDP ports the game has open, like `netstat` shows) and the times of the game's save files. Never the traffic, never the game's memory (1.0.10, log only) |
 | Send fake input | No |
-| Change game files | Only the player's own settings, when a button is pressed: `GameUserSettings.ini` (the game's menu settings) and, while the game is closed, a whole copy of the key file the game itself wrote. Never a file of the installed game |
+| Change game files | Only the player's own settings, when a button is pressed: `GameUserSettings.ini` (the game's menu settings) and, while the game is closed, the player's keys: a changed key or a whole copy of the key file the game itself wrote. Never a file of the installed game |
 | Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button or, with "Help the server status page" switched on, every 10 minutes while the game runs. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
 | Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read by the app itself (`src/reader.rs`), on this computer. Nothing is saved or sent anywhere |

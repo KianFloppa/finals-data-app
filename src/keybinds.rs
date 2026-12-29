@@ -1,14 +1,17 @@
 //! THE FINALS' key bindings (SaveGames\EmbarkSaveGameClientKeyBindings.sav): shows which keys were changed in the game,
 //! and keeps whole copies of the file under names, to switch between them or get them back after a reset.
 //!
-//! The file belongs to the game and its format is Embark's own. So the app never writes single keys into it: it only
-//! puts back a complete file that the game itself wrote. Only while the game is closed, and with a backup first.
+//! Single keys can be changed too (keyfile.rs), but only of actions whose exact name the game has written itself at some time, and only
+//! when the whole file is understood byte for byte. Everything only while the game is closed, and with a backup first.
 
+use crate::keyfile::{self, Bind};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "EmbarkSaveGameClientKeyBindings.sav";
 const MOST: usize = 12;
+/// Names the game wrote on Kian's PC (version 12.7). All others are learned from the player's own file
+const ACTIONS: [&str; 6] = ["Skill", "Jump", "InspectWeapon", "CycleNextActiveItem", "CyclePrevActiveItem", "SpectatorSpeedDecrease"];
 
 fn file() -> Option<PathBuf> {
     Some(crate::signals::save_dir()?.join(FILE))
@@ -91,6 +94,53 @@ impl Store {
     fn profile(&self, name: &str) -> Result<PathBuf, String> {
         Ok(self.own.join(format!("{}.sav", clean(name)?)))
     }
+    /// Every action whose name is known: from now, from saved and older files, and noted before
+    fn actions(&self) -> Vec<String> {
+        let notes = self.own.join("actions.txt");
+        let noted = std::fs::read_to_string(&notes).unwrap_or_default();
+        let mut all: Vec<String> = ACTIONS.iter().map(|a| a.to_string()).chain(noted.lines().map(String::from)).collect();
+        let mut files = vec![self.game.clone()];
+        files.extend(self.list(&self.own));
+        files.extend(self.list(&self.own.join("backups")));
+        for b in files.iter().filter_map(|f| keyfile::read(&std::fs::read(f).ok()?)).flatten() {
+            if !all.contains(&b.action) {
+                all.push(b.action);
+            }
+        }
+        let new: String = all.iter().skip(ACTIONS.len()).map(|a| format!("{a}\n")).collect();
+        if new != noted && std::fs::create_dir_all(&self.own).is_ok() {
+            let _ = std::fs::write(&notes, new);
+        }
+        all
+    }
+    /// Other keys for one action. "keys": the names of keys it has now, or what the page saw being pressed; null: the game's standard
+    fn set(&self, v: &Value, running: bool) -> Result<String, String> {
+        if running {
+            return Err("Close THE FINALS first. It would write its own keys over these.".into());
+        }
+        let action = v["action"].as_str().unwrap_or("");
+        if !self.actions().iter().any(|a| a == action) {
+            return Err("The app does not know this action yet. Change its key once in the game, then it can be changed here.".into());
+        }
+        let now = Store::read(&self.game)?;
+        let has = keyfile::read(&now).unwrap_or_default();
+        let keys = match v["keys"].as_array() {
+            None => None,
+            Some(k) => {
+                let mut out: Vec<Bind> = vec![];
+                for k in k.iter().filter_map(Value::as_str).take(4) {
+                    let b = has.iter().find(|b| b.action == action && b.key == k && k != "None").cloned();
+                    let b = b.or_else(|| keyfile::unreal(k).map(|key| Bind { action: action.into(), with: [false; 4], key })).ok_or("THE FINALS can't use this key.")?;
+                    if !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+                Some(out)
+            }
+        };
+        self.put(&keyfile::set(&now, action, keys.as_deref())?)?;
+        Ok(format!("{} is changed for the next start of THE FINALS.", nice(action)))
+    }
     fn list(&self, dir: &Path) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "sav")).collect();
         v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
@@ -160,7 +210,14 @@ impl Store {
                 Some(json!({"name": p.file_stem()?.to_string_lossy(), "same": same, "keys": pairs(&b)}))
             })
             .collect();
-        json!({"found": now.is_some(), "keys": now.as_deref().map(pairs).unwrap_or_default(), "saved": saved,
+        // what can be changed one by one: [the game's name, for people, its keys now (null: the game's standard)]
+        let own = now.as_deref().and_then(keyfile::read);
+        let single: Vec<Value> = own.iter().flat_map(|own| self.actions().into_iter().map(|a| {
+            let k: Vec<Value> = own.iter().filter(|b| b.action == a && b.key != "None").map(|b| json!([b.key, nice(&b.key)])).collect();
+            let set = own.iter().any(|b| b.action == a);
+            json!([a, nice(&a), if set { json!(k) } else { Value::Null }])
+        })).collect();
+        json!({"single": single, "found": now.is_some(), "keys": now.as_deref().map(pairs).unwrap_or_default(), "saved": saved,
                "undo": !self.list(&self.own.join("backups")).is_empty()})
     }
 }
@@ -169,10 +226,18 @@ pub fn state() -> Value {
     Store::here().map_or(Value::Null, |s| s.state())
 }
 
+/// While the game runs: notes the names of actions whose keys are changed in its menu
+pub fn learn_now() {
+    if let Ok(s) = Store::here() {
+        s.actions();
+    }
+}
+
 /// What the buttons on the page do. Gives the sentence for the page.
-pub fn act(op: &str, name: &str, running: bool) -> Result<String, String> {
-    let s = Store::here()?;
+pub fn act(op: &str, v: &Value, running: bool) -> Result<String, String> {
+    let (s, name) = (Store::here()?, v["name"].as_str().unwrap_or(""));
     match op {
+        "keys_set" => s.set(v, running),
         "keys_save" => s.save(name).map(|n| format!("Saved as \"{n}\".")),
         "keys_use" => s.apply(name, running).map(|_| format!("\"{name}\" is in place for the next start of THE FINALS.")),
         "keys_undo" => s.undo(running).map(|_| "The keys from before are back.".into()),
@@ -214,6 +279,34 @@ mod tests {
         assert_eq!(clean("  Heavy / Shield..\\ ").unwrap(), "Heavy  Shield");
         assert!(clean("../..").is_err() && clean("nul").is_err() && clean("COM1").is_err() && clean("").is_err());
         assert_eq!(clean("Größe").unwrap(), "Größe");
+    }
+
+    #[test]
+    fn changes_single_keys() {
+        let d = std::env::temp_dir().join(format!("fd-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("game")).unwrap();
+        let s = Store { game: d.join("game").join(FILE), own: d.join("own") };
+        let b = |a: &str, k: &str| Bind { action: a.into(), with: [false; 4], key: k.into() };
+        let before = keyfile::tests::file(&[b("Dash", "Q"), b("Jump", "SpaceBar"), b("Jump", "MouseScrollDown")]);
+        std::fs::write(&s.game, &before).unwrap();
+        assert!(s.set(&json!({"action": "Dash", "keys": ["KeyE"]}), true).is_err(), "never while the game runs");
+        assert!(s.set(&json!({"action": "Reload", "keys": ["KeyE"]}), false).is_err(), "never a name the game has not written");
+        assert!(s.set(&json!({"action": "Dash", "keys": ["Escape"]}), false).is_err());
+        assert_eq!(std::fs::read(&s.game).unwrap(), before);
+        s.set(&json!({"action": "Dash", "keys": ["KeyE", "Mouse4"]}), false).unwrap();
+        s.set(&json!({"action": "Jump", "keys": ["SpaceBar"]}), false).unwrap();
+        s.set(&json!({"action": "Skill", "keys": []}), false).unwrap();
+        let st = s.state();
+        let one = |a: &str| st["single"].as_array().unwrap().iter().find(|x| x[0] == a).unwrap()[2].clone();
+        assert_eq!((one("Dash"), one("Jump"), one("Skill"), one("InspectWeapon")), (json!([["E", "E"], ["ThumbMouseButton", "Thumb Mouse Button"]]), json!([["SpaceBar", "Space Bar"]]), json!([]), Value::Null));
+        s.set(&json!({"action": "Dash", "keys": null}), false).unwrap();
+        assert!(s.actions().contains(&"Dash".to_string()), "a name once seen stays known");
+        for _ in 0..4 {
+            s.undo(false).unwrap();
+        }
+        assert_eq!(std::fs::read(&s.game).unwrap(), before);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

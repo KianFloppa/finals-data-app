@@ -14,6 +14,7 @@ mod alerts;
 mod embark;
 mod game_settings;
 mod keybinds;
+mod keyfile;
 mod log;
 mod net;
 mod overlay;
@@ -947,7 +948,7 @@ impl App {
                 // the "Game settings" tab: THE FINALS' own menu settings file
                 let op = v["op"].as_str().unwrap_or("get");
                 if op.starts_with("keys_") {
-                    let r = keybinds::act(op, v["name"].as_str().unwrap_or(""), game_settings::running());
+                    let r = keybinds::act(op, &v, game_settings::running());
                     let ok = r.is_ok();
                     self.push_game(&r.unwrap_or_else(|e| e), ok);
                     return;

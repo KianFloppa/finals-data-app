@@ -67,10 +67,15 @@ impl Probe {
                 crate::log::log(format!("signal: game ports {} ({long} long-lived open)", summary(&notes)));
             }
         }
+        // its menu writes a changed setting or key at once: words and names worth knowing (only reads the player's own files)
+        crate::game_settings::learn_now();
         for (name, t) in save_times() {
             let changed = self.saves.get(&name).is_some_and(|old| *old != t);
             if changed {
                 crate::log::log(format!("signal: game saved {name}"));
+                if name.contains("KeyBindings") {
+                    crate::keybinds::learn_now();
+                }
             }
             self.saves.insert(name, t);
         }
