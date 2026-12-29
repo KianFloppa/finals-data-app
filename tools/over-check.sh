@@ -14,7 +14,8 @@ P
 # the app finds the game by its program's name
 cp /usr/bin/python3 /home/b/Discovery.exe; chmod 755 /home/b/Discovery.exe
 cat > /home/b/in.sh <<'I'
-echo "display ${DISPLAY-none} ${WAYLAND_DISPLAY-none} ${XAUTHORITY-none} $(ls /tmp/.X11-unix)"; xprop -root 2>&1 | head -3; sleep 3; xprop -root 2>&1 | head -2; plasmashell >/dev/null 2>&1 & sleep 12
+echo "display ${DISPLAY-none} ${WAYLAND_DISPLAY-none} ${XAUTHORITY-none} $(ls /tmp/.X11-unix)"; xprop -root -spy >/dev/null 2>&1 &
+plasmashell >/dev/null 2>&1 & sleep 12
 PYTHONHOME=/usr /home/b/Discovery.exe /home/b/win.py steam_app_2073850 '#204060' 1 >/out/game.txt 2>&1 & sleep 4
 cat > $HOME/script <<'S'
 14000 {"t":"gametoast"}
@@ -23,7 +24,7 @@ cat > $HOME/script <<'S'
 S
 FD_SCRIPT=$HOME/script /home/b/FinalsData --tray >/out/app.txt 2>&1 & t=$(date +%s)
 at() { while [ $(($(date +%s) - t)) -lt $1 ]; do sleep .1; done; }
-pic() { QT_QPA_PLATFORM=wayland timeout 15 spectacle -b -n -f -o /out/$1.png 2>/out/spectacle.txt; }
+pic() { QT_QPA_PLATFORM=wayland QT_QUICK_BACKEND=software timeout 15 spectacle -b -n -f -o /out/$1.png 2>/out/spectacle.txt; }
 seen() { for n in "FINALS-DATA overlay" "FINALS-DATA over the game"; do for i in $(xdotool search --name "^$n\$" 2>/dev/null); do xwininfo -id $i | grep -q IsViewable && echo -n "[$n] "; done; done; echo; }
 at 15; pic 1-toast; echo "1 in the game, pop-up: $(seen)"
 at 19; pic 2-over; echo "2 app over the game: $(seen) active $(xdotool getactivewindow getwindowname 2>&1)"; xprop -root _NET_CLIENT_LIST 2>&1 | head -2
