@@ -13,9 +13,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev >/dev/null && cargo build --quiet
       - run: mkdir out && docker run --rm --privileged -v "$PWD:/r" -v "$PWD/out:/out" archlinux:base bash /r/tools/arch-check.sh /r/target/debug/FinalsData
-      - name: Everything over the game stays with the game
-        if: always()
-        run: docker run --rm --privileged -v "$PWD:/r" -v "$PWD/out:/out" archlinux:base bash /r/tools/over-check.sh /r/target/debug/FinalsData
       - uses: actions/upload-artifact@v6
         if: always()
         with: {name: pictures, path: out}

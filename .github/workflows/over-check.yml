@@ -1,0 +1,15 @@
+# Everything over the game stays with the game: tools/over-check.sh. By hand, and on the branch over-check
+name: Over check
+on:
+  workflow_dispatch:
+  push: {branches: [over-check]}
+permissions: {contents: read}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libwebkit2gtk-4.1-dev libayatana-appindicator3-dev >/dev/null && cargo build --quiet
+      - run: mkdir out && docker run --rm --privileged -v "$PWD:/r" -v "$PWD/out:/out" archlinux:base bash /r/tools/over-check.sh /r/target/debug/FinalsData
