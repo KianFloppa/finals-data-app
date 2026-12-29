@@ -392,6 +392,18 @@ impl Overlay {
         show_no_focus(&self.window);
     }
 
+    /// Out of sight while the game is not in front; what it shows goes on, and `back` brings it back (the copy on the stream stays)
+    pub fn away(&mut self) {
+        self.visible = false;
+        OWN_RECTS.lock().unwrap()[slot(self.kind)] = None;
+        hide_window(&self.window);
+        drawing(&self.webview, false);
+    }
+
+    pub fn back(&mut self, s: &Settings) {
+        self.show(s);
+    }
+
     pub fn visible(&self) -> bool {
         self.visible
     }

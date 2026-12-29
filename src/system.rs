@@ -226,9 +226,10 @@ mod imp {
         C.get_or_init(|| std::env::var_os("DISPLAY").and_then(|_| RustConnection::connect(None).ok())).as_ref()
     }
 
-    /// On Linux the scoreboard reader needs X11 (Proton games run under XWayland, which is X11).
+    /// Is the game the window somebody plays in right now? Up to 1.15.2 this said yes always, so pop-ups and lobby ranks showed over
+    /// every other program too. A game with a Wayland window of its own is not in X11's list: then it is in front when no X11 window is
     pub fn game_in_front(_pid: u32) -> bool {
-        x11().is_some()
+        x11().is_some() && if game_xid().is_some() { game_has_focus() } else { active_window().is_none_or(|w| w == 0) }
     }
 
     /// Linux: only Tab is supported (X11 key code 23); other keys need a keyboard-map lookup.
@@ -244,13 +245,21 @@ mod imp {
 
     /// The game's window under Proton (x, y, width, height in screen pixels), found by the class Steam gives it.
     pub fn game_window() -> Option<(i32, i32, i32, i32)> {
+        game_find().map(|g| g.1)
+    }
+
+    fn game_xid() -> Option<u32> {
+        game_find().map(|g| g.0)
+    }
+
+    fn game_find() -> Option<(u32, (i32, i32, i32, i32))> {
         use x11rb::connection::Connection as _;
         use x11rb::protocol::xproto::AtomEnum;
         let (c, screen) = x11()?;
         let root = c.setup().roots[*screen].root;
         let list = c.intern_atom(false, b"_NET_CLIENT_LIST").ok()?.reply().ok()?.atom;
         let all = c.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
-        let mut best: Option<(i32, i32, i32, i32)> = None;
+        let mut best: Option<(u32, (i32, i32, i32, i32))> = None;
         for w in all.value32()? {
             let Some(class) = c.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok()) else { continue };
             if !String::from_utf8_lossy(&class.value).contains("steam_app_2073850") {
@@ -259,8 +268,8 @@ mod imp {
             let Some(g) = c.get_geometry(w).ok().and_then(|r| r.reply().ok()) else { continue };
             let Some(at) = c.translate_coordinates(w, root, 0, 0).ok().and_then(|r| r.reply().ok()) else { continue };
             let r = (at.dst_x as i32, at.dst_y as i32, g.width as i32, g.height as i32);
-            if best.is_none_or(|b| r.2 * r.3 > b.2 * b.3) {
-                best = Some(r);
+            if best.is_none_or(|(_, b)| r.2 * r.3 > b.2 * b.3) {
+                best = Some((w, r));
             }
         }
         best
@@ -296,9 +305,13 @@ mod imp {
         use tao::platform::unix::WindowExtUnix as _;
         let g = w.gtk_window();
         g.realize(); // before its first show it has no number yet
+        let id = g.window().and_then(|x| x.downcast::<gdkx11::X11Window>().ok()).map(|x| x.xid() as u32);
+        if let Some(id) = id {
+            belongs_to_game(id);
+        }
         w.set_visible(true);
         w.set_focus();
-        let Some(id) = g.window().and_then(|x| x.downcast::<gdkx11::X11Window>().ok()).map(|x| x.xid() as u32) else { return };
+        let Some(id) = id else { return };
         std::thread::spawn(move || {
             for _ in 0..60 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -307,6 +320,17 @@ mod imp {
                 }
             }
         });
+    }
+
+    /// Tells the desktop that this window is a part of the game's (like a dialog). Without it the desktop took it for another program,
+    /// and put the full screen game behind the taskbar the moment it opened
+    fn belongs_to_game(id: u32) {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, PropMode};
+        use x11rb::wrapper::ConnectionExt as _;
+        let (Some((c, _)), Some(game)) = (x11(), game_xid()) else { return };
+        let _ = c.change_property32(PropMode::REPLACE, id, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[game]);
+        let _ = c.flush();
     }
 
     fn ask_front(id: u32) -> Option<()> {

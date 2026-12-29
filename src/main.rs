@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use settings::Settings;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -124,6 +125,8 @@ pub enum UserEvent {
     OverLeft,
     /// the app was over the game a minute ago
     OverOld,
+    /// something of ours is on the screen (or waits for it): is the game still in front?
+    Look,
     Show,
     Update(Option<update::UpdateInfo>, bool),
     /// Result of "Check for updates" (tray or settings page).
@@ -263,6 +266,14 @@ struct App {
     last_share: Option<std::time::Instant>,
     /// the last quiet "is running" in the game, or when the game was found
     reminded: Option<std::time::Instant>,
+    /// pop-ups that came while the game was not in front: they wait for it
+    held: Vec<Value>,
+    /// a pop-up is running but out of sight, because the game is not in front
+    toast_away: bool,
+    /// the pop-up on the screen was asked for in the settings: it shows everywhere
+    toast_anywhere: bool,
+    /// how often in a row the game was not in front (UserEvent::Look)
+    gone: u8,
 }
 
 fn icon(size: u32) -> Option<Icon> {
@@ -446,11 +457,17 @@ impl App {
         o.since = std::time::Instant::now();
         log::log(if aim { "aim training over the game" } else { "app over the game" });
         self.over_tell();
+        self.keep_looking();
         self.push_state();
     }
 
     /// Back to the game. The page is told first, so nothing in it goes on running.
     fn over_hide(&mut self) {
+        self.over_away(true);
+    }
+
+    /// `game`: the game gets the focus back
+    fn over_away(&mut self, game: bool) {
         let Some(o) = &mut self.over else { return };
         if !o.shown {
             return;
@@ -459,7 +476,9 @@ impl App {
         o.since = std::time::Instant::now();
         o.w.window.set_visible(false);
         overlay::drawing(&o.w.webview, false);
-        system::give_back(o.before);
+        if game {
+            system::give_back(o.before);
+        }
         self.over_tell();
         if !self.game_running {
             self.over = None; // nothing to come back to: free its memory
@@ -719,7 +738,80 @@ impl App {
         }
     }
 
+    /// Everything over the game belongs to the game: while another program is in front, pop-ups wait
     fn toast(&mut self, target: &EventLoopWindowTarget<UserEvent>, t: &Value) {
+        if self.game_running && !self.in_front() {
+            self.held.push(t.clone());
+            if self.held.len() > 3 {
+                self.held.remove(0);
+            }
+            return self.keep_looking();
+        }
+        self.toast_now(target, t, false);
+    }
+
+    /// The game, or the app over it
+    fn in_front(&self) -> bool {
+        system::game_has_focus() || system::game_pid().is_some_and(system::game_in_front) || self.over.as_ref().is_some_and(|o| o.shown && o.w.window.is_focused())
+    }
+
+    /// Asks again in a quarter of a second, as long as something of ours is on the screen or waits
+    fn keep_looking(&self) {
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        if ASKED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            ASKED.store(false, Ordering::Relaxed);
+            let _ = p.send_event(UserEvent::Look);
+        });
+    }
+
+    fn look(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let shown = |o: &Option<overlay::Overlay>| o.as_ref().is_some_and(|o| o.visible());
+        let over = self.over.as_ref().is_some_and(|o| o.shown);
+        if !self.game_running {
+            self.held.clear(); // the match is over and nobody looks at the game
+            self.toast_away = false;
+            return;
+        }
+        if !(shown(&self.toast) || shown(&self.panel) || over || self.toast_away || !self.held.is_empty()) {
+            return;
+        }
+        if self.in_front() {
+            self.gone = 0;
+            let s = self.s.clone();
+            if std::mem::take(&mut self.toast_away) && let Some(o) = &mut self.toast {
+                o.back(&s);
+            }
+            for t in std::mem::take(&mut self.held) {
+                self.toast_now(target, &t, false);
+            }
+        } else {
+            // twice in a row: between two windows there is a moment without any
+            self.gone = self.gone.saturating_add(1);
+            if self.gone >= 2 {
+                if !self.toast_anywhere && let Some(o) = self.toast.as_mut().filter(|o| o.visible()) {
+                    o.away();
+                    self.toast_away = true;
+                }
+                if !self.toast_anywhere && let Some(o) = self.panel.as_mut().filter(|o| o.visible()) {
+                    o.hide();
+                }
+                if self.over.as_ref().is_some_and(|o| o.shown && o.since.elapsed() > Duration::from_millis(1500)) {
+                    self.over_away(false); // somebody went on to another program: it stays in front
+                }
+            }
+        }
+        self.keep_looking();
+    }
+
+    fn toast_now(&mut self, target: &EventLoopWindowTarget<UserEvent>, t: &Value, anywhere: bool) {
+        self.toast_anywhere = anywhere;
+        self.toast_away = false;
+        self.keep_looking();
         log::log(format!("pop-up: {} {}", t["kicker"].as_str().unwrap_or(""), t["side"].as_str().unwrap_or("")));
         self.ensure_overlay(target, overlay::Kind::Toast);
         let s = self.s.clone();
@@ -811,8 +903,8 @@ impl App {
                 }
             }
             "test" => match v["what"].as_str().unwrap_or("") {
-                "drop" => self.toast(target, &json!({"cls":"down","kicker":"RANKED","big":"#2,140","side":"down 160 places","from":1980,
-                    "lines":["-312 RS, now 40,908","Down to Diamond 3"],"league":"diamond-3","sound":"down"})),
+                "drop" => self.toast_now(target, &json!({"cls":"down","kicker":"RANKED","big":"#2,140","side":"down 160 places","from":1980,
+                    "lines":["-312 RS, now 40,908","Down to Diamond 3"],"league":"diamond-3","sound":"down"}), true),
                 "panel" => {
                     self.ensure_overlay(target, overlay::Kind::Panel);
                     let s = self.s.clone();
@@ -824,6 +916,8 @@ impl App {
                     if let Some(o) = &mut self.panel {
                         o.panel(&p, &s, false);
                     }
+                    self.toast_anywhere = true;
+                    self.keep_looking();
                 }
                 "sound" => {
                     self.ensure_overlay(target, overlay::Kind::Toast);
@@ -835,8 +929,8 @@ impl App {
                         o.play(&name, self.s.volume);
                     }
                 }
-                _ => self.toast(target, &json!({"cls":"up","kicker":"RANKED","big":"#1,980","side":"up 160 places","from":2140,
-                    "lines":["+312 RS, now 41,220","Promoted to Diamond 2"],"league":"diamond-2","sound":"up"})),
+                _ => self.toast_now(target, &json!({"cls":"up","kicker":"RANKED","big":"#1,980","side":"up 160 places","from":2140,
+                    "lines":["+312 RS, now 41,220","Promoted to Diamond 2"],"league":"diamond-2","sound":"up"}), true),
             },
             "check" => {
                 let _ = self.watch_tx.send(watch::Cmd::CheckNow);
@@ -930,6 +1024,11 @@ impl App {
             }
             "update" => self.install_update(target),
             "overclose" => self.over_hide(),
+            // test builds (tools/over-check.sh): the key for the app over the game, and a pop-up as the game brings it
+            #[cfg(debug_assertions)]
+            "overkey" => self.over_key(target, false),
+            #[cfg(debug_assertions)]
+            "gametoast" => self.toast(target, &json!({"cls":"up","kicker":"RANKED","big":"#1,980","side":"up","lines":[],"league":"","sound":""})),
             "open" => {
                 if let Some(u) = v["url"].as_str() {
                     system::open_link(u);
@@ -1120,6 +1219,10 @@ fn main() {
         game_running: false,
         last_share: None,
         reminded: None,
+        held: vec![],
+        toast_away: false,
+        toast_anywhere: false,
+        gone: 0,
         hotkeys: None,
         #[cfg(target_os = "linux")]
         kde_keys: None,
@@ -1240,12 +1343,17 @@ fn main() {
                 app.pinging = false;
                 app.pages(&format!("window.__fdApp && window.__fdApp.ping && window.__fdApp.ping({r})"));
             }
+            Event::UserEvent(UserEvent::Look) => app.look(target),
             Event::UserEvent(UserEvent::OverOld) => {
                 if app.over.as_ref().is_some_and(|o| !o.shown && o.since.elapsed() >= Duration::from_secs(60)) {
                     app.over = None;
                 }
             }
             Event::UserEvent(UserEvent::OverlayIdle(kind)) => {
+                if kind == overlay::Kind::Toast {
+                    app.toast_away = false;
+                    app.toast_anywhere = false;
+                }
                 let playing = app.game_running;
                 let o = if kind == overlay::Kind::Toast { &mut app.toast } else { &mut app.panel };
                 if let Some(w) = o {
@@ -1314,6 +1422,7 @@ fn main() {
                 if let Some(o) = &mut app.panel {
                     o.panel(&p, &s, true);
                 }
+                app.keep_looking();
             }
             Event::UserEvent(UserEvent::Scan(scan::ScanOut::PanelHide)) => {
                 if let Some(o) = &mut app.panel {
