@@ -2,8 +2,9 @@
 # Does everything over the game stay with the game? A pretend full screen game, another program, and the debug build of the app, on a pretend
 # screen with openbox (KDE's Wayland part crashes without a graphics card). Ubuntu: openbox xdotool x11-utils python3-tk dbus-x11 xvfb imagemagick
 # Usage: over-check.sh <debug build> <empty folder for the pictures>
+PY=$(for p in /usr/bin/python3 /usr/bin/python3.*[0-9]; do "$p" -c "import tkinter" 2>/dev/null && echo "$p" && break; done); export PY
 set -u; APP=$(realpath "$1"); W=$(realpath "$2"); export APP W; mkdir -p "$W/home"
-cp "$(readlink -f /usr/bin/python3)" "$W/Discovery.exe"   # the app finds the game by its program's name
+cp "$(readlink -f "$PY")" "$W/Discovery.exe"   # the app finds the game by its program's name
 cat > "$W/win.py" <<'P'
 import sys, tkinter
 n,c,f=sys.argv[1:4]; w=tkinter.Tk(className=n); w.title(n); w.configure(bg=c)
@@ -21,7 +22,7 @@ act() { xdotool getactivewindow getwindowname 2>&1; }
 pic() { import -window root $W/$1.png; }
 at 15; pic 1; echo "1 in the game: $(seen) active $(act)"
 at 19; pic 2; echo "2 app over the game: $(seen) active $(act)"; for i in $(xdotool search --name "^FINALS-DATA over the game\$"); do xprop -id $i WM_TRANSIENT_FOR; done
-/usr/bin/python3 $W/win.py other '#603020' 0 & o=$!; at 26; xdotool search --class '^other$' windowactivate 2>/dev/null; at 28; pic 3; echo "3 other program: $(seen) active $(act)"
+$PY $W/win.py other '#603020' 0 & o=$!; at 26; xdotool search --class '^other$' windowactivate 2>/dev/null; at 28; pic 3; echo "3 other program: $(seen) active $(act)"
 at 37; pic 4; echo "4 pop-up comes meanwhile: $(seen)"
 kill $o; sleep .5; xdotool search --class steam_app_2073850 windowactivate; sleep 1.5; pic 5; echo "5 back: $(seen) active $(act)"
 kill $A
