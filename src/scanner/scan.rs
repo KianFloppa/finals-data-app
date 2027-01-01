@@ -299,6 +299,13 @@ fn somebody_missing(now: &[String], last: Option<&Vec<String>>) -> bool {
     last.is_some_and(|l| embark_ids(l).iter().any(|(n, x)| !ids.iter().any(|(m, y)| same_name(m, n) && (x.starts_with(y.as_str()) || y.starts_with(x.as_str())))))
 }
 
+/// Two scoreboards with (nearly) no number in common are two matches. Too few names read: nothing can be said.
+fn other_lobby(now: &[String], last: &[String]) -> bool {
+    let numbers = |l: &[String]| embark_ids(l).into_iter().map(|i| i.1).filter(|d| d.len() == 4).collect::<std::collections::HashSet<_>>();
+    let (a, b) = (numbers(now), numbers(last));
+    a.len() >= 6 && b.len() >= 6 && a.intersection(&b).count() <= 2
+}
+
 /// Same name, or one misread letter in a name of 6 letters or more (same length: text recognition swaps letters,
 /// it rarely drops one; "CHEEPIE" is not "CheepieX").
 fn same_name(read: &str, real: &str) -> bool {
@@ -814,6 +821,10 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
             let st = store.lock().unwrap().clone();
             let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
             earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
+            // almost nobody from the last reading is here: another match, so nobody from there stays
+            if earlier.last().is_some_and(|e| other_lobby(&texts(&lines), &e.2)) {
+                earlier.clear();
+            }
             let before: Vec<Vec<String>> = earlier.iter().map(|e| e.2.clone()).collect();
             // the most names one reading of this match had: a single reading often misses one or two
             let most = before.iter().map(|e| match_lines(e, &[], &me).ids).max().unwrap_or(0);
@@ -839,6 +850,8 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                 found = look(&lines, nameless);
             }
             let fresh = texts(&lines);
+            // the names stood somewhere else than last time: the map has to show that place, or the next look could not be compared
+            let letters = if letters.names == *NAMES.lock().unwrap() { letters } else { picture.letters() };
             last_read = found.panel.is_some().then(|| (letters, lines));
             // the last reading's text, only on this computer, replaced every time: shows exactly what was read
             if !same {
@@ -1078,11 +1091,17 @@ impl Seen {
         let (from, to) = *NAMES.lock().unwrap();
         let mut on = vec![];
         for line in self.px.chunks_exact(self.w * 4).step_by(3) {
-            on.extend(line[self.w * from / 1000 * 4..self.w * to / 1000 * 4].chunks_exact(4).step_by(3).map(|p| u8::from(p[0].min(p[1]).min(p[2]) > 180)));
+            on.extend(line[self.w * from / 1000 * 4..self.w * to / 1000 * 4].chunks_exact(4).step_by(3).map(|p| match (p[0], p[1], p[2]) {
+                (0, 0, 0) => HIDDEN,
+                (a, b, c) => u8::from(a.min(b).min(c) > 180),
+            }));
         }
         Letters { rows: self.h.div_ceil(3), on, names: (from, to) }
     }
 }
+
+/// In the map of letters: one of our own windows covers this place (they are painted black in the picture), so nobody knows
+const HIDDEN: u8 = 2;
 
 /// See Seen::letters
 #[derive(Clone, PartialEq)]
@@ -1095,14 +1114,14 @@ struct Letters {
 impl Letters {
     /// Where the names are not the same any more: (top, bottom) in pixels. None: too much of it, or not comparable
     fn changed(&self, now: &Letters, row: f32) -> Option<Vec<(f32, f32)>> {
-        if self.rows != now.rows || self.on.len() != now.on.len() || self.names != now.names || self.rows == 0 || self.on.iter().filter(|v| **v > 0).count() < 200 {
+        if self.rows != now.rows || self.on.len() != now.on.len() || self.names != now.names || self.rows == 0 || self.on.iter().filter(|v| **v == 1).count() < 200 {
             return None;
         }
         let w = self.on.len() / self.rows;
         let mut out: Vec<(f32, f32)> = vec![];
         for (y, (a, b)) in self.on.chunks_exact(w).zip(now.on.chunks_exact(w)).enumerate() {
             // single dots come and go with what moves behind the scoreboard
-            if a.iter().zip(b).filter(|(a, b)| a != b).count() < 4 {
+            if a.iter().zip(b).filter(|(a, b)| a != b && **a != HIDDEN && **b != HIDDEN).count() < 4 {
                 continue;
             }
             let (top, end) = (y as f32 * 3.0 - row, y as f32 * 3.0 + row);
@@ -1569,6 +1588,10 @@ mod tests {
         dot.on[150] ^= 1;
         assert_eq!(all.changed(&dot, 20.0), Some(vec![]));
         assert_eq!(all.changed(&Letters { rows: 199, ..all.clone() }, 20.0), None);
+        // the panel opens over some names: hidden is not gone
+        let mut under = all.clone();
+        under.on[5000..9000].fill(HIDDEN);
+        assert_eq!(all.changed(&under, 20.0), Some(vec![]));
         let none = Letters { on: vec![0; 20000], ..all.clone() };
         assert_eq!(none.changed(&none, 20.0), None);
         assert_eq!(all.changed(&none, 20.0), None);
@@ -1576,6 +1599,17 @@ mod tests {
         let old = [line(50.0, "A#1111"), line(150.0, "B#2222"), line(250.0, "C#3333")];
         let new = patch(&old, &[(130.0, 179.0)], |_| vec![line(120.0, "half"), line(151.0, "D#4444")]);
         assert_eq!(texts(&new), ["A#1111", "D#4444", "C#3333"]);
+    }
+
+    #[test]
+    fn the_next_match_starts_empty() {
+        let lobby = |from: u32| (0..10).map(|i| format!("PLAYER{}#{:04}", (b'A' + i as u8) as char, from + i * 7)).collect::<Vec<_>>();
+        let (a, mut b) = (lobby(1000), lobby(5000));
+        assert!(other_lobby(&b, &a) && !other_lobby(&a, &a) && !other_lobby(&b[..4], &a));
+        b[0] = a[0].clone(); // you are in both
+        assert!(other_lobby(&b, &a));
+        // half of the lobby left and others came: still the same match
+        assert!(!other_lobby(&[&a[..5], &b[5..]].concat(), &a));
     }
 
     #[test]
