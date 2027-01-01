@@ -11,7 +11,7 @@ Written in Rust.
 
 ## Features
 
-- **Rank pop-ups for every mode** you are on (Ranked, Team Deathmatch, Blast Off, PowerShift, Quick Cash, World Tour and
+- **Rank pop-ups for every mode** you are on (Ranked, Team Deathmatch, PowerShift, Quick Cash, World Tour and
   the rest): new rank, places up or down, points, promotions and demotions, entering or dropping out of the top 10,000.
   By default a pop-up comes when your points change because you played. "Every time my rank changes" (off by default)
   also shows rank changes caused by other players, with a minimum number of places. Each mode can be switched off.
@@ -78,24 +78,12 @@ Written in Rust.
 - **Your own top bar:** pin any page from the menu (up to 8); in the app the defaults also include Overlay and Game settings.
 - **Backup and Restore:** profile, favorites, top bar, music, loadout and the overlay settings in one small file or code,
   restore it on the site, in another browser or in the app. No account.
-- **Lobby ranks (experimental, off by default):** hold your scoreboard key on the match scoreboard and a panel shows
-  the players in your lobby who are in a top 10,000: their rank in the mode you choose (Auto, since 1.0.19: the board most players in the lobby
-  are on, since matchmaking puts players of one mode together), or their best other mode, with their Ranked league as an extra line. Every mode's board of this season is
-  read in the background (about 0.5 MB each, every 20 minutes, only while the game runs and lobby ranks is on). Only whole Embark IDs (name and
-  #1234) count, only on a real match scoreboard; the key comes from the game's own key bindings file (Tab if unchanged,
-  Windows). Every reading is written to the log, and a problem shows as a pop-up. It works while pop-ups are paused.
-  Since 1.0.18 the panel follows the key: it fades in when the key goes down (the last reading of the match at once,
-  a newer one right after, at most every 4 s) and fades out when the key is let go. The app's own windows are blanked
-  out of the screen picture, so it never reads its own panel or pop-ups.
-  The reader returns the scoreboard in pieces (the greyed #1234 apart from the name), so the rows are put back
-  together by their position on the screen. The last reading's text stays in `lobby-ranks-last.txt` next to the log
-  (this computer only, replaced on every reading) so a misread can be checked.
-  Since 1.0.19: rows with stats but no name (short names next to the platform icons were sometimes skipped) get a
-  second look at the name column alone, twice as big; names of only numbers ("44#1622") are found; event boards with
-  their own names (like Örf) are not counted as a mode. The panel shows at once and fills in after the second look.
-  In the menus the panel stays away: the last panel is dropped once the match is over (the game saves
-  DialogueHistory.sav when a match ends; only that file's date is read), and if two readings in a row show no
-  scoreboard, a panel that is up fades out.
+- **Lobby ranks (experimental, off by default):** hold your scoreboard key on the match scoreboard and a panel shows the players in your
+  lobby who are in a top 10,000: their rank in the mode you play, or their best other mode, with their Ranked league as an extra line.
+  Since 1.17.0 the mode is read from the scoreboard's title instead of guessed, there is one way of reading instead of Light and Live, and
+  while the key is down only rows that changed are read again. How it works, file by file: **[src/scanner](src/scanner/README.md)**, and in plain words
+  at https://finals-data.app/app/scanner/. Every playable mode's board of this season is read in the background (about 0.5 MB each, every 20 minutes, only while
+  the game runs and lobby ranks is on). The app's own windows are blanked out of the picture. In the menus the panel stays away.
 - **Tray icon:** open, show my rank now, overlay settings, pause pop-ups, quit. Start with the computer (optional).
   Only one copy runs at a time.
 - **Your player, checked:** type a few letters and pick yourself from the suggestions; the full Embark name is saved and
@@ -149,7 +137,7 @@ before back to the front (`SetForegroundWindow`, what Alt+Tab does).
 | Change game files | Only the player's own settings, when a button is pressed: `GameUserSettings.ini` (the game's menu settings) and, while the game is closed, the player's keys: a changed key or a whole copy of the key file the game itself wrote. Never a file of the installed game |
 | Send packets to the game's servers | Only the optional ping test: the game's tiny region-ping packet (UDP port 7600) to each region's ping endpoints, only when you press the button or, with "Help the server status page" switched on, every 10 minutes while the game runs. Never to your match server, never part of the game's own traffic |
 | Open a network port | Only `127.0.0.1:47392` for the OBS overlay (this computer only, GET only, refuses other Host names, can be switched off) |
-| Read the screen | Only the optional lobby ranks: one normal screenshot of the middle of the screen while Tab is held, at most every 10 seconds, read by the app itself (`src/reader.rs`), on this computer. Nothing is saved or sent anywhere |
+| Read the screen | Only the optional lobby ranks: normal screenshots while Tab is held (about 2 a second, most of them only compared with the last one), read by the app itself ([src/scanner](src/scanner/README.md)), on this computer. No picture is saved or sent anywhere; only the text of the last reading stays on your computer, to find mistakes |
 
 The Tab key is read with `GetAsyncKeyState` (the same way push-to-talk keys work), only while lobby ranks is on and the
 game is in front.
@@ -200,8 +188,9 @@ cargo test
 | `src/watch.rs` | rank watcher: reads the boards after each refresh, works out the pop-ups (`change_toast`, unit tested) |
 | `src/embark.rs` | reads Embark's board pages, finds a player by Embark, Steam, PlayStation or Xbox name |
 | `src/overlay.rs`, `assets/overlay.html` | the pop-up and the lobby panel (local page, strict CSP, outside text only as plain text) |
-| `src/reader.rs` | our own text reader for the scoreboard, the same on Windows and Linux (how it was trained: `tools/reader`) |
-| `src/scan.rs` | lobby ranks: screenshot, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
+| `src/scanner/reader.rs` | our own text reader for the scoreboard, the same on Windows and Linux (how it was trained: `tools/reader`) |
+| `src/scanner/` | the whole scoreboard scanner (own README): the mode from the title (`title.rs`), the text reader (`reader.rs`), playable modes (`modes.rs`) |
+| `src/scanner/scan.rs` | lobby ranks: screenshot, name matching (unit tested, folds 0/o, 1/l/i, 5/s mix-ups) |
 | `src/system.rs` | game running and in front, Tab key, start with the computer, open links, Linux app menu entry |
 | `src/update.rs` | self-update (at start before any window, then every 30 min) |
 | `src/log.rs` | small log file (`log.txt` in the app's data folder, under 200 KB) |

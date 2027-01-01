@@ -8,6 +8,27 @@
 #               apt install libwebkit2gtk-4.1-dev
 set -euo pipefail
 cd "$(dirname "$0")"
+# The scanner may only get better: 15 real scoreboards (private, they show other players' names) must give at least the best result so far
+B=${BENCH:-../thefinals-data/app/bench}
+if [ -d "$B" ]; then
+  T=$(mktemp -d)
+  python3 - "$B" "$T" <<'PY'
+import json, os, shutil, sys
+from PIL import Image
+b, t = sys.argv[1:3]
+shots = json.load(open(os.path.join(b, "truth.json")))
+for s in shots:
+    Image.open(os.path.join(b, s["file"])).convert("RGB").save(os.path.join(t, s["file"][:-4] + ".ppm"))
+    s["file"] = s["file"][:-4] + ".ppm"
+json.dump(shots, open(os.path.join(t, "truth.json"), "w"))
+shutil.copy(os.path.join(b, "best.txt"), t)
+PY
+  BENCH=$T cargo test --release bench_all -- --ignored --nocapture 2>/dev/null | grep -E "missed|players|test result" || true
+  BENCH=$T cargo test --release --quiet bench_all -- --ignored >/dev/null 2>&1 || { echo "NOT RELEASED: the scanner is worse than before"; exit 1; }
+  rm -rf "$T"
+else
+  echo "NOT RELEASED: the scanner test pictures are missing ($B)"; exit 1
+fi
 # FROM=<folder>: takes FinalsData.exe and FinalsData-linux-x86_64 from there (built by .github/workflows/build.yml) instead of building
 if [ -z "${FROM:-}" ]; then
   cargo test --release --quiet

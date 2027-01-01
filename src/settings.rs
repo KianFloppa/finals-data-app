@@ -44,8 +44,6 @@ pub struct Settings {
     pub lobby_board: String,
     /// Lobby ranks: players not on that mode's top 10,000 show their best other mode.
     pub lobby_best: bool,
-    /// Lobby ranks: read the scoreboard again every second while the key is held, instead of once per press.
-    pub scan_live: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
     pub paused: bool,
@@ -115,7 +113,6 @@ impl Default for Settings {
             scan_scale: 100,
             lobby_board: "auto".into(),
             lobby_best: true,
-            scan_live: false,
             autostart: false,
             close_to_tray: true,
             paused: false,

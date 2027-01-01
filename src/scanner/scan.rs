@@ -1,15 +1,13 @@
-//! Experimental, off by default: the scoreboard reader. While THE FINALS is in front and Tab is held on the match
-//! scoreboard (1.0.11: only when the picture shows a real scoreboard, never in the menus),
-//! it takes ONE picture of the middle of the screen (a new one at most every 4 seconds, one more when somebody is missing, and one
-//! every second with the setting scan_live), reads the text in it
-//! (our own reader, reader.rs) and looks the names up in the ranked board the
-//! app already downloaded, so the lookup costs no network at all. It never reads or changes the game
-//! itself, only the picture on the screen, like a screenshot tool.
-//! Cost: one screen picture per Tab press and about 0.1 s of text recognition, on one or two threads that only get what the game leaves.
-//! A picture that shows the same names as the one before is not read again.
+//! The scoreboard scanner (off by default, experimental). While THE FINALS is in front and the scoreboard key is held, it takes a
+//! picture of the screen, like a screenshot tool, reads the mode (title.rs) and the names (reader.rs) in it and looks the names up in
+//! the public leaderboards the app already downloaded. It never reads or changes the game itself. README.md in this folder explains it.
+//!
+//! One way of reading since 1.17 (before: "Light" and "Live"): the whole scoreboard is read once. While the key stays down a new
+//! picture is only compared with the last one (a few thousandths of a second), and when a name changed, only those rows are read again.
 
 use crate::embark::{self, Board, Row};
 use crate::settings::Settings;
+use crate::title::Mode;
 use crate::watch::{RankedCache, league_slug};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -104,7 +102,24 @@ fn digits(s: &str) -> Option<String> {
 /// Puts the scoreboard's rows back together. Text recognition hands back pieces (often one per cell, and the greyed
 /// "#1234" apart from the name); each piece comes with its place on the screen. Pieces at the same height are one
 /// row, read left to right. Input: (x, y, width, height, text).
+#[cfg(test)]
 pub fn rows_from_words(words: &[(f32, f32, f32, f32, String)]) -> Vec<String> {
+    texts(&lines_from_words(words))
+}
+
+/// One line of text and where it stands: its middle and its height, in pixels of the picture
+#[derive(Clone, Debug)]
+pub struct Line {
+    y: f32,
+    h: f32,
+    text: String,
+}
+
+fn texts(lines: &[Line]) -> Vec<String> {
+    lines.iter().map(|l| l.text.clone()).collect()
+}
+
+fn lines_from_words(words: &[(f32, f32, f32, f32, String)]) -> Vec<Line> {
     let mut ws: Vec<&(f32, f32, f32, f32, String)> = words.iter().filter(|w| !w.4.trim().is_empty() && w.3 > 0.0).collect();
     ws.sort_by(|a, b| (a.1 + a.3 / 2.0).total_cmp(&(b.1 + b.3 / 2.0)));
     let mut rows: Vec<(f32, f32, Vec<&(f32, f32, f32, f32, String)>)> = vec![]; // (center, height, pieces)
@@ -121,9 +136,9 @@ pub fn rows_from_words(words: &[(f32, f32, f32, f32, String)]) -> Vec<String> {
         }
     }
     rows.into_iter()
-        .map(|(_, _, mut pieces)| {
+        .map(|(y, h, mut pieces)| {
             pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
-            pieces.iter().map(|p| p.4.trim()).collect::<Vec<_>>().join(" ")
+            Line { y, h, text: pieces.iter().map(|p| p.4.trim()).collect::<Vec<_>>().join(" ") }
         })
         .collect()
 }
@@ -249,17 +264,27 @@ pub fn embark_ids(lines: &[String]) -> Vec<(String, String)> {
 
 /// Scoreboard rows with stats but no Embark ID: names the reader skipped (it happens with short names next to the
 /// platform icons, like "NIX" or "44"). Pure, so it is unit tested.
+#[cfg(test)]
 pub fn rows_without_id(lines: &[String]) -> usize {
+    lines.iter().filter(|l| only_numbers(l)).count()
+}
+
+fn only_numbers(l: &String) -> bool {
+    let numbers = l
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || c == ','))
+        .count();
+    numbers >= 2 && embark_ids(std::slice::from_ref(l)).is_empty()
+}
+
+/// Where rows stand that have numbers but no name: (top, bottom). A row whose name was read as a line of its own is not one of them.
+fn nameless_rows(lines: &[Line]) -> Vec<(f32, f32)> {
+    let named: Vec<&Line> = lines.iter().filter(|l| !embark_ids(std::slice::from_ref(&l.text)).is_empty()).collect();
     lines
         .iter()
-        .filter(|l| {
-            let numbers = l
-                .split_whitespace()
-                .filter(|w| w.chars().any(|c| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || c == ','))
-                .count();
-            numbers >= 2 && embark_ids(std::slice::from_ref(*l)).is_empty()
-        })
-        .count()
+        .filter(|l| only_numbers(&l.text) && !named.iter().any(|n| (n.y - l.y).abs() < 0.9 * n.h.max(l.h)))
+        .map(|l| (l.y - 1.6 * l.h, l.y + 1.6 * l.h))
+        .collect()
 }
 
 /// Which earlier readings of a match still count. Every row had its name: only the last one, so whoever left is gone with the second
@@ -347,7 +372,15 @@ pub fn match_lines(lines: &[String], rows: &[Row], me: &str) -> Scan {
                     same_name(n, &rn).then(|| (edits(n, &rn), i))
                 })
                 .min();
-            let Some((_, best)) = hit else { continue };
+            // the club tag stuck to the name ("gTOTOCHIC#0290", "D9DAELTAM#1169"): the number is right and the end is a whole name
+            let tagged = || {
+                cands.iter().copied().filter_map(|i| {
+                    let (rn, _) = split(&rows[i].name)?;
+                    let extra = n.chars().count().checked_sub(rn.chars().count())?;
+                    (rn.chars().count() >= 4 && (1..=8).contains(&extra) && n.ends_with(&rn)).then_some((extra, i))
+                }).min()
+            };
+            let Some((_, best)) = hit.or_else(tagged) else { continue };
             best
         } else {
             // only the start of the number was read: the exact name, and only if one ranked player fits
@@ -535,7 +568,7 @@ pub fn is_mode_board(b: &embark::BoardInfo, season: u32) -> bool {
 }
 
 fn mode_boards(ranked: &Board) -> Vec<embark::BoardInfo> {
-    ranked.live.iter().filter(|b| is_mode_board(b, ranked.info.season)).cloned().collect()
+    ranked.live.iter().filter(|b| is_mode_board(b, ranked.info.season) && crate::modes::playable(&b.slug)).cloned().collect()
 }
 
 /// Auto: the board most players on this scoreboard are on. Matchmaking puts players of one mode together, so that
@@ -568,19 +601,6 @@ pub fn auto_board(hits: &[BoardHits], last: Option<&str>) -> (String, bool) {
     (leader.label.clone(), false)
 }
 
-/// The mode's name, if it is written on the scoreboard. A line with an Embark ID is a player, whatever they are called.
-fn mode_on_screen(lines: &[String]) -> Option<&'static str> {
-    let text: Vec<String> = lines.iter().filter(|l| embark_ids(std::slice::from_ref(*l)).is_empty()).map(|l| l.to_uppercase()).collect();
-    let has = |w: &str| text.iter().any(|l| l.contains(w));
-    // the slanted title: "JNuLLbLA5", "JNLL bLA5" and "ULLbLA5l" on real screens
-    if text.iter().any(|l| l.replace(' ', "").contains("LLBLA")) { return Some("Blast Off") }
-    [("JINGLE BLAST", "Blast Off"), ("BLAST OFF", "Blast Off"), ("TEAM DEATHMATCH", "Team Deathmatch"), ("POWER SHIFT", "PowerShift"),
-     ("POWERSHIFT", "PowerShift"), ("POINT BREAK", "Point Break"), ("QUICK CASH", "Quick Cash"), ("WORLD TOUR", "World Tour")]
-        .into_iter()
-        .find(|(w, _)| has(w))
-        .map(|(_, m)| m)
-}
-
 /// Modes with ten players (5v5). With 11 or more names on the scoreboard it is none of them: Jingle Blast (the Blast Off
 /// board) is 6v6, and its players are also on the PowerShift and Team Deathmatch boards, so counting alone got it wrong.
 fn too_many_for(label: &str, ids: usize) -> bool {
@@ -594,6 +614,7 @@ fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache)
         if !settings.lock().unwrap().scanner || crate::system::game_pid().is_none() {
             continue;
         }
+        crate::modes::refresh();
         let Some(ranked) = cache.lock().unwrap().clone() else { continue };
         for b in mode_boards(&ranked) {
             let fresh = store.lock().unwrap().get(&b.slug).is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(20 * 60));
@@ -610,6 +631,9 @@ fn keep_boards(store: Store, settings: Arc<Mutex<Settings>>, cache: RankedCache)
         }
     }
 }
+
+/// While the key stays down: how long until the next look at the scoreboard
+const LOOK: Duration = Duration::from_millis(400);
 
 pub enum ScanOut {
     Panel(Value),
@@ -646,7 +670,6 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
         std::thread::Builder::new().name("lobby-boards".into()).spawn(move || keep_boards(st, se, ca)).ok();
     }
     let mut held = Duration::ZERO;
-    let mut last: Option<Instant> = None;
     let mut pid: Option<u32> = None;
     let mut pid_checked: Option<Instant> = None;
     let mut own: Option<(Instant, Arc<Board>)> = None;
@@ -661,12 +684,16 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
     // the last readings of this match: a name read once stays, even if the next reading misses it
     let mut earlier: Vec<(Instant, std::time::SystemTime, Vec<String>)> = vec![];
     // the letters in the picture that was read last, and what they said
-    let mut last_read: Option<(Vec<u8>, Vec<String>)> = None;
+    let mut last_read: Option<(Letters, Vec<Line>)> = None;
+    // the mode this match's scoreboard said: a match has only one
+    let mut mode: Option<(Instant, std::time::SystemTime, Mode)> = None;
+    // the next reading looks at everything again
+    let mut whole = false;
     loop {
-        let (on, me, lobby_board, lobby_best, live) = {
+        let (on, me, lobby_board, lobby_best) = {
             let s = settings.lock().unwrap();
             // holding the scoreboard key is a request, so lobby ranks works even while pop-ups are paused
-            (s.scanner, s.player.clone(), s.lobby_board.clone(), s.lobby_best, s.scan_live)
+            (s.scanner, s.player.clone(), s.lobby_board.clone(), s.lobby_best)
         };
         if !on {
             held = Duration::ZERO;
@@ -713,6 +740,7 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
             next_try = Instant::now();
             if last_panel.as_ref().is_some_and(|(_, at, _)| match_ended_since(*at)) {
                 last_panel = None;
+                last_read = None;
             }
             if let Some((t, _, v)) = &last_panel {
                 if t.elapsed() < Duration::from_secs(90) {
@@ -721,18 +749,34 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                 }
             }
         }
-        // a new reading: at most every 4 s; while the scoreboard is still opening, again after 150 ms (up to 5 tries)
-        // After a panel: once more when somebody was missing, and with scan_live every second
+        // a new reading: while the scoreboard is still opening, again after 150 ms (up to 5 tries). After a panel: a look every
+        // 400 ms while the key stays down, which reads only what changed
         let more = pressed && again.is_some_and(|t| Instant::now() >= t);
-        let due = pressed
-            && tries < 5
-            && Instant::now() >= next_try
-            && (tries > 0 || live || last.is_none_or(|t| t.elapsed() > Duration::from_secs(4)));
+        let due = pressed && again.is_none() && tries < 5 && Instant::now() >= next_try;
         if due || more {
             tries += u32::from(!more);
             again = None;
             next_try = Instant::now() + Duration::from_millis(150);
-            last = Some(Instant::now());
+            let started = Instant::now();
+            let picture = match Seen::take() {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::log::log(format!("lobby ranks: {e}"));
+                    out(ScanOut::Note(e));
+                    std::thread::sleep(step);
+                    continue;
+                }
+            };
+            let letters = picture.letters();
+            let row = picture.screen.1 as f32 * 0.016;
+            let parts = last_read.as_ref().filter(|_| !whole).and_then(|(l, _)| l.changed(&letters, row));
+            let same = parts.as_ref().is_some_and(|p| p.is_empty());
+            // nothing changed and nobody is looked for: done, this look cost next to nothing
+            if same && more && shown {
+                again = Some(Instant::now() + LOOK);
+                std::thread::sleep(step);
+                continue;
+            }
             // the ranked board: the one the rank watcher already has, or our own copy (refreshed every 30 min)
             let board = cache.lock().unwrap().clone().or_else(|| {
                 if own.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(1800)) {
@@ -743,98 +787,98 @@ pub fn run(settings: Arc<Mutex<Settings>>, cache: RankedCache, stream: crate::wa
                 }
                 own.as_ref().map(|(_, b)| b.clone())
             });
-            let started = Instant::now();
-            // still the same names (while Tab is held): the last reading counts again
-            let picture = Seen::take();
-            let seen_now = picture.as_ref().map(|p| p.letters()).unwrap_or_default();
-            let same = more && last_read.as_ref().is_some_and(|(l, _)| same_letters(l, &seen_now));
-            let rows = picture.as_ref().map_err(|e| e.clone()).map(|p| match &last_read {
-                Some((_, rows)) if same => rows.clone(),
-                _ => p.rows(),
-            });
-            match (board, rows) {
-                (None, _) => {
-                    crate::log::log("lobby ranks: could not load the ranked board");
-                    out(ScanOut::Note("Could not load the ranked board".into()))
+            let Some(b) = board else {
+                crate::log::log("lobby ranks: could not load the ranked board");
+                out(ScanOut::Note("Could not load the ranked board".into()));
+                std::thread::sleep(step);
+                continue;
+            };
+            let how = if same { "same" } else if parts.is_some() { "part" } else { "all" };
+            let mut lines = match (&last_read, &parts) {
+                (Some((_, old)), Some(parts)) => patch(old, parts, |p| picture.part(p, 1.0)),
+                _ => picture.lines(),
+            };
+            whole = false;
+            // the title: once for every press, until it was read in this match
+            if mode.as_ref().is_some_and(|(t, at, _)| t.elapsed() > Duration::from_secs(40 * 60) || match_ended_since(*at)) {
+                mode = None;
+            }
+            let mut title = String::new();
+            if !more || mode.is_none() {
+                title = picture.title();
+                if let Some(m) = crate::title::mode(&title) {
+                    mode = Some((Instant::now(), std::time::SystemTime::now(), m));
                 }
-                (_, Err(e)) => {
-                    crate::log::log(format!("lobby ranks: {e}"));
-                    out(ScanOut::Note(e))
+            }
+            let said = mode.as_ref().map(|m| m.2);
+            let st = store.lock().unwrap().clone();
+            let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
+            earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
+            let before: Vec<Vec<String>> = earlier.iter().map(|e| e.2.clone()).collect();
+            // the most names one reading of this match had: a single reading often misses one or two
+            let most = before.iter().map(|e| match_lines(e, &[], &me).ids).max().unwrap_or(0);
+            let look = |lines: &[Line], nameless: usize| reading(&texts(lines), said, still_count(&before, nameless), most, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
+            // rows with numbers but without a name: what is known already shows, then only those rows are read again, bigger
+            let skipped = if same { vec![] } else { nameless_rows(&lines) };
+            let mut nameless = skipped.len();
+            let mut found = look(&lines, nameless);
+            let first = started.elapsed().as_millis();
+            if let (Some(p), true, true) = (&found.panel, pressed, !skipped.is_empty()) {
+                if !(shown && last_panel.as_ref().is_some_and(|l| l.2 == *p)) {
+                    out(ScanOut::Panel(p.clone()));
+                    shown = true;
                 }
-                (Some(b), Ok(lines)) => {
-                    let mut lines = lines;
-                    let st = store.lock().unwrap().clone();
-                    let last_change = stream.lock().unwrap()["change"]["board"].as_str().map(|x| x.to_string());
-                    earlier.retain(|(t, at, _)| t.elapsed() < Duration::from_secs(300) && !match_ended_since(*at));
-                    let before: Vec<Vec<String>> = earlier.iter().map(|e| e.2.clone()).collect();
-                    // the most names one reading of this match had: a single reading often misses one or two
-                    let most = before.iter().map(|e| match_lines(e, &[], &me).ids).max().unwrap_or(0);
-                    let look = |lines: &[String], nameless: usize| reading(lines, still_count(&before, nameless), most, &b, &st, &me, &lobby_board, lobby_best, last_change.as_deref());
-                    // names the first reading skipped (stats without a name): look at the name column again, bigger
-                    let skipped = rows_without_id(&lines);
-                    let mut nameless = skipped;
-                    let mut found = look(&lines, nameless);
-                    let mut log_line = format!("{} rows, {}", lines.len(), found.log);
-                    if found.panel.is_some() && skipped > 0 && !same {
-                        if let Some(p) = &found.panel {
-                            if pressed {
-                                out(ScanOut::Panel(p.clone()));
-                                shown = true;
-                            }
-                        }
-                        let t = Instant::now();
-                        match picture.as_ref().map(|p| p.names_closer()) {
-                            Ok(more) if !more.is_empty() => {
-                                let before = found.ids;
-                                lines.push("--- the name column again, bigger ---".into());
-                                lines.extend(more);
-                                nameless = skipped.saturating_sub(match_lines(&lines, &[], &me).ids.saturating_sub(before));
-                                found = look(&lines, nameless);
-                                log_line += &format!("; {skipped} rows without a name, second look: {} more IDs ({} ms)", found.ids.saturating_sub(before), t.elapsed().as_millis());
-                            }
-                            Ok(_) => {}
-                            Err(e) => log_line += &format!("; second look failed: {e}"),
-                        }
+                for at in skipped.iter().take(4) {
+                    let named: Vec<Line> = picture.part(*at, 1.35).into_iter().filter(|l| !embark_ids(std::slice::from_ref(&l.text)).is_empty()).collect();
+                    if !named.is_empty() {
+                        lines.extend(named);
+                        nameless -= 1;
                     }
-                    let fresh = lines.clone();
-                    if !same {
-                        last_read = found.panel.is_some().then(|| (seen_now, fresh.clone()));
+                }
+                lines.sort_by(|a, b| a.y.total_cmp(&b.y));
+                found = look(&lines, nameless);
+            }
+            let fresh = texts(&lines);
+            last_read = found.panel.is_some().then(|| (letters, lines));
+            // the last reading's text, only on this computer, replaced every time: shows exactly what was read
+            if !same {
+                let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), format!("{title}\n{}", fresh.join("\n")));
+                let heading = if title.is_empty() { String::new() } else { format!(", title \"{}\"", title.chars().filter(|c| !c.is_control()).take(40).collect::<String>()) };
+                crate::log::log(format!("lobby ranks: {how}, {}{heading}; {} rows without a name, {nameless} still; {first} ms, in all {} ms", found.log, skipped.len(), started.elapsed().as_millis()));
+            }
+            match found.panel {
+                Some(panel) => {
+                    tries = 5; // done for this press
+                    blind = 0;
+                    // somebody from the last reading is not in this one: everything once more, to be sure he left
+                    let missing = !same && nameless == 0 && somebody_missing(&fresh, before.last());
+                    whole = missing;
+                    again = Some(Instant::now() + if missing { Duration::from_millis(350) } else { LOOK });
+                    // nothing new: nothing to draw
+                    if pressed && !(shown && last_panel.as_ref().is_some_and(|l| l.2 == panel)) {
+                        out(ScanOut::Panel(panel.clone()));
+                        shown = true;
                     }
-                    // the last reading's text, only on this computer, replaced every time: shows exactly what was read
-                    if !same {
-                        let _ = std::fs::write(crate::settings::data_dir().join("lobby-ranks-last.txt"), lines.join("\n"));
-                        crate::log::log(format!("lobby ranks: {log_line}, {} ms", started.elapsed().as_millis()));
+                    last_panel = Some((Instant::now(), std::time::SystemTime::now(), panel));
+                    earlier.push((Instant::now(), std::time::SystemTime::now(), fresh));
+                    if earlier.len() > 3 {
+                        earlier.remove(0);
                     }
-                    match found.panel {
-                        Some(panel) => {
-                            tries = 5; // done for this press
-                            blind = 0;
-                            let missing = !more && nameless == 0 && somebody_missing(&fresh, before.last());
-                            again = (missing || live).then(|| Instant::now() + Duration::from_millis(if missing { 350 } else { 1000 }));
-                            // nothing new: nothing to draw
-                            if pressed && !(shown && last_panel.as_ref().is_some_and(|l| l.2 == panel)) {
-                                out(ScanOut::Panel(panel.clone()));
-                                shown = true;
-                            }
-                            last_panel = Some((Instant::now(), std::time::SystemTime::now(), panel));
-                            earlier.push((Instant::now(), std::time::SystemTime::now(), fresh));
-                            if earlier.len() > 3 {
-                                earlier.remove(0);
-                            }
-                        }
-                        // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held.
-                        // Two readings without a scoreboard while the last panel shows: not in a match, so it goes.
-                        None => {
-                            crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", found.ids));
-                            blind += u32::from(more);
-                            if more && blind < 2 {
-                                again = Some(Instant::now() + Duration::from_millis(350));
-                            } else if (tries >= 2 || more) && shown {
-                                shown = false;
-                                last_panel = None;
-                                out(ScanOut::PanelHide);
-                                crate::log::log("lobby ranks: not in a match, the last panel is hidden");
-                            }
+                }
+                // the scoreboard was still opening, or Tab in the menus: try again in a moment while it is held.
+                // Two readings without a scoreboard while the last panel shows: not in a match, so it goes.
+                None => {
+                    crate::log::log(format!("lobby ranks: no match scoreboard on screen ({} ids read)", found.ids));
+                    blind += u32::from(more);
+                    if more && blind < 2 {
+                        again = Some(Instant::now() + Duration::from_millis(350));
+                    } else if (tries >= 2 || more) && shown {
+                        shown = false;
+                        last_panel = None;
+                        out(ScanOut::PanelHide);
+                        crate::log::log("lobby ranks: not in a match, the last panel is hidden");
+                        if more {
+                            tries = 5;
                         }
                     }
                 }
@@ -861,7 +905,8 @@ struct Reading {
 }
 
 /// Matches the text read from the screen with Ranked and every mode board, and builds the panel.
-fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
+#[allow(clippy::too_many_arguments)]
+fn reading(lines: &[String], title: Option<Mode>, earlier: &[Vec<String>], most: usize, b: &Board, st: &HashMap<String, (Instant, Arc<Board>)>, me: &str, lobby_board: &str, lobby_best: bool, last_change: Option<&str>) -> Reading {
     // whether this is a scoreboard, and how many are on it, says this reading alone; who they are, the earlier ones too
     let scan = match_lines(lines, &b.rows, me);
     let all: Vec<String> = if scan.is_scoreboard() { lines.iter().chain(earlier.iter().flatten()).cloned().collect() } else { lines.to_vec() };
@@ -875,17 +920,18 @@ fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st
             }
         }
     }
-    // which mode: the setting, or (auto) the board most players here are on
+    // which mode: the setting, or (auto) what the title of the scoreboard says. Only when it can't be read: the board most players
+    // here are on, a guess
     let auto = lobby_board.eq_ignore_ascii_case("auto");
     let most = most.max(scan.ids);
     let possible: Vec<BoardHits> = hits
         .iter()
-        .filter(|h| !too_many_for(&h.label, most))
+        .filter(|h| if title == Some(Mode::Cup) { h.ranked || h.label == "World Tour" } else { !too_many_for(&h.label, most) })
         .map(|h| BoardHits { label: h.label.clone(), ranked: h.ranked, unit: h.unit.clone(), players: h.players.clone() })
         .collect();
-    let guess = match mode_on_screen(lines) {
-        Some(m) => (hits.iter().find(|h| h.label.replace(' ', "").eq_ignore_ascii_case(&m.replace(' ', ""))).map_or(m.to_string(), |h| h.label.clone()), true),
-        None => auto_board(&possible, last_change.filter(|l| !too_many_for(l, most))),
+    let guess = match title {
+        Some(Mode::Board(m)) => (hits.iter().find(|h| h.label.replace(' ', "").eq_ignore_ascii_case(&m.replace(' ', ""))).map_or(m.to_string(), |h| h.label.clone()), true),
+        _ => auto_board(&possible, last_change.filter(|l| !too_many_for(l, most))),
     };
     let chosen = match lobby_board.to_lowercase().as_str() {
         "auto" => guess.0.clone(),
@@ -893,6 +939,8 @@ fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st
         _ => lobby_board.to_string(),
     };
     let sure = !auto || guess.1;
+    let read = auto && matches!(title, Some(Mode::Board(_)));
+    let name = b.live.iter().find(|i| i.label() == chosen && i.season == b.info.season).map_or(chosen.clone(), crate::modes::shown);
     let players = lobby_panel(&hits, &chosen, lobby_best);
     let log = format!(
         "{} player IDs, own ID {}, {} ranked, {} on any board ({} boards), mode {chosen}{}",
@@ -901,15 +949,17 @@ fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st
         scan.players.len(),
         players.len(),
         hits.len(),
-        if auto { " (auto)" } else { "" }
+        if read { " (title)" } else if auto { " (guess)" } else { "" }
     );
     let panel = scan.is_scoreboard().then(|| {
         let how = if !auto {
-            chosen.clone()
+            name.clone()
+        } else if read {
+            format!("{name}, as the scoreboard says")
         } else if sure {
-            format!("{chosen}, the mode most of them are on")
+            format!("{name}, the mode most of them are on")
         } else {
-            format!("{chosen} is a guess: too few of them on one mode board")
+            format!("{name} is a guess: the title could not be read")
         };
         let note = if lobby_best {
             format!("Read {} players. {how}, or their best other mode. Only top 10,000 players show up.", scan.ids)
@@ -917,7 +967,7 @@ fn reading(lines: &[String], earlier: &[Vec<String>], most: usize, b: &Board, st
             format!("Read {} players. {how} only. Only top 10,000 players show up.", scan.ids)
         };
         json!({"players": players, "read": scan.ids, "note": note,
-            "title": format!("LOBBY: {}{}", chosen.to_uppercase(), if sure { "" } else { "?" }), "chosen": chosen,
+            "title": format!("LOBBY: {}{}", name.to_uppercase(), if sure { "" } else { "?" }), "chosen": chosen,
             "empty": format!("Nobody on this scoreboard is in a top 10,000{}.", if lobby_best { "" } else { " of this mode" })})
     });
     Reading { panel, ids: scan.ids, log }
@@ -971,35 +1021,110 @@ fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// The scoreboard's rows (for trying it out from the command line)
+/// The title and the scoreboard's rows (for trying it out from the command line)
 pub fn read_screen() -> Result<Vec<String>, String> {
-    Seen::take().map(|p| p.rows())
+    Seen::take().map(|p| [vec![p.title()], texts(&p.lines())].concat())
 }
 
 /// One picture of the scoreboard, for everything one reading needs
-struct Seen { px: Vec<u8>, w: usize, h: usize, screen: usize }
+struct Seen {
+    /// the scoreboard: 4 bytes for each pixel, `w` x `h`
+    px: Vec<u8>,
+    w: usize,
+    h: usize,
+    /// the top of the screen with the title, as wide as the scoreboard
+    top: Vec<u8>,
+    /// the whole screen: width and height
+    screen: (usize, usize),
+}
+
 impl Seen {
     fn take() -> Result<Seen, String> {
-        let (px, w, h, screen) = board_picture()?;
-        Ok(Seen { px, w, h, screen })
+        let (px, screen) = screen_picture()?;
+        Ok(Seen::cut(px, screen))
     }
-    fn rows(&self) -> Vec<String> {
-        behind_the_game(|| read_board(&self.px, self.w, self.h, self.screen))
+
+    /// `px`: the middle of the screen like crop() says, but from the very top of the screen
+    fn cut(mut px: Vec<u8>, screen: (usize, usize)) -> Seen {
+        let (_, y0, cw, ch) = crop(screen.0 as i32, screen.1 as i32);
+        let line = cw as usize * 4;
+        let top = px[..((crate::title::TOP * screen.1 as f32) as usize + 1).min(px.len() / line) * line].to_vec();
+        px.drain(..y0 as usize * line);
+        Seen { px, w: cw as usize, h: ch as usize, top, screen }
     }
-    /// A second look at the name column only, with more detail, for rows whose name was not found the first time
-    fn names_closer(&self) -> Vec<String> {
-        let (from, to) = *NAMES.lock().unwrap();
-        behind_the_game(|| rows_from_words(&words_in(&self.px, self.w, self.h, self.screen, self.w * from / 1000, self.w * to / 1000, 1.35)))
+
+    fn title(&self) -> String {
+        behind_the_game(|| crate::title::read(&self.top, self.w, crop(self.screen.0 as i32, self.screen.1 as i32).0 as usize, self.screen.0, self.screen.1))
     }
-    /// The white letters in the name column as a small map: only when these change it is worth reading again
-    fn letters(&self) -> Vec<u8> {
-        let (from, to) = *NAMES.lock().unwrap();
-        let mut out = vec![];
-        for line in self.px.chunks_exact(self.w * 4).step_by(3) {
-            out.extend(line[self.w * from / 1000 * 4..self.w * to / 1000 * 4].chunks_exact(4).step_by(3).map(|p| u8::from(p[0].min(p[1]).min(p[2]) > 180)));
+
+    fn lines(&self) -> Vec<Line> {
+        behind_the_game(|| read_lines(&self.px, self.w, self.h, self.screen.1))
+    }
+
+    /// Only the rows between these heights, in the name column. `detail`: how much bigger than usual
+    fn part(&self, (from, to): (f32, f32), detail: f32) -> Vec<Line> {
+        let (y0, y1) = (from.max(0.0) as usize, (to.max(0.0) as usize).min(self.h));
+        if y1 < y0 + 16 {
+            return vec![];
         }
-        out
+        let (l, r) = *NAMES.lock().unwrap();
+        let px = &self.px[y0 * self.w * 4..y1 * self.w * 4];
+        let words = behind_the_game(|| words_in(px, self.w, y1 - y0, self.screen.1, self.w * l / 1000, self.w * r / 1000, detail));
+        lines_from_words(&words).into_iter().map(|x| Line { y: x.y + y0 as f32, ..x }).collect()
     }
+
+    /// The white letters in the name column as a small map: only when these change it is worth reading again
+    fn letters(&self) -> Letters {
+        let (from, to) = *NAMES.lock().unwrap();
+        let mut on = vec![];
+        for line in self.px.chunks_exact(self.w * 4).step_by(3) {
+            on.extend(line[self.w * from / 1000 * 4..self.w * to / 1000 * 4].chunks_exact(4).step_by(3).map(|p| u8::from(p[0].min(p[1]).min(p[2]) > 180)));
+        }
+        Letters { rows: self.h.div_ceil(3), on, names: (from, to) }
+    }
+}
+
+/// See Seen::letters
+#[derive(Clone, PartialEq)]
+struct Letters {
+    rows: usize,
+    on: Vec<u8>,
+    names: (usize, usize),
+}
+
+impl Letters {
+    /// Where the names are not the same any more: (top, bottom) in pixels. None: too much of it, or not comparable
+    fn changed(&self, now: &Letters, row: f32) -> Option<Vec<(f32, f32)>> {
+        if self.rows != now.rows || self.on.len() != now.on.len() || self.names != now.names || self.rows == 0 || self.on.iter().filter(|v| **v > 0).count() < 200 {
+            return None;
+        }
+        let w = self.on.len() / self.rows;
+        let mut out: Vec<(f32, f32)> = vec![];
+        for (y, (a, b)) in self.on.chunks_exact(w).zip(now.on.chunks_exact(w)).enumerate() {
+            // single dots come and go with what moves behind the scoreboard
+            if a.iter().zip(b).filter(|(a, b)| a != b).count() < 4 {
+                continue;
+            }
+            let (top, end) = (y as f32 * 3.0 - row, y as f32 * 3.0 + row);
+            match out.last_mut() {
+                Some(l) if top <= l.1 => l.1 = end,
+                _ => out.push((top, end)),
+            }
+        }
+        (out.iter().map(|(a, b)| b - a).sum::<f32>() < self.rows as f32 * 3.0 * 0.4).then_some(out)
+    }
+}
+
+/// The last reading with the changed parts read again
+fn patch(old: &[Line], parts: &[(f32, f32)], read: impl Fn((f32, f32)) -> Vec<Line>) -> Vec<Line> {
+    let mut out: Vec<Line> = old.iter().filter(|l| !parts.iter().any(|(a, b)| l.y > *a && l.y < *b)).cloned().collect();
+    for p in parts {
+        // a row at the edge is only half in the picture: a little more is read, and only what has its middle inside counts
+        let room = (p.1 - p.0) * 0.25;
+        out.extend(read((p.0 - room, p.1 + room)).into_iter().filter(|l| l.y > p.0 && l.y < p.1));
+    }
+    out.sort_by(|a, b| a.y.total_cmp(&b.y));
+    out
 }
 
 /// On a thread of its own that only runs when the game has nothing to do on that core
@@ -1013,25 +1138,23 @@ fn behind_the_game<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-/// The same names at the same places? A few letters more or less are fine, a row that came or went is not: one name is far more
-/// than a hundredth of all letters
-fn same_letters(a: &[u8], b: &[u8]) -> bool {
-    let on = a.iter().map(|v| *v as usize).sum::<usize>();
-    a.len() == b.len() && on > 200 && a.iter().zip(b).filter(|(a, b)| a != b).count() * 100 <= on
-}
-
 /// Where the names stood last time, in thousandths of the picture's width: usually left of the middle
 static NAMES: Mutex<(usize, usize)> = Mutex::new(USUAL);
 const USUAL: (usize, usize) = (79, 500);
 
 /// Only the part with the names is read. With a contract on the screen the whole scoreboard stands somewhere else, and that part ends
 /// in the middle of the names: then the whole width is read in one piece, and the next time the right part at once.
+#[cfg(test)]
 pub fn read_board(px: &[u8], w: usize, h: usize, screen: usize) -> Vec<String> {
+    texts(&read_lines(px, w, h, screen))
+}
+
+fn read_lines(px: &[u8], w: usize, h: usize, screen: usize) -> Vec<Line> {
     let (from, to) = *NAMES.lock().unwrap();
     let (from, to) = (w * from / 1000, w * to / 1000);
     let words = words_in(px, w, h, screen, from, to, 1.0);
-    let rows = rows_from_words(&words);
-    let found = embark_ids(&rows).len();
+    let rows = lines_from_words(&words);
+    let found = embark_ids(&texts(&rows)).len();
     // a name that touches the edge is probably cut off there
     let edge = h as f32 * 0.012;
     let cut = words.iter().filter(|x| x.0 < edge || x.0 + x.2 > (to - from) as f32 - edge).count();
@@ -1039,8 +1162,8 @@ pub fn read_board(px: &[u8], w: usize, h: usize, screen: usize) -> Vec<String> {
         return rows;
     }
     let all = words_in(px, w, h, screen, 0, w, 1.0);
-    let wide = rows_from_words(&all);
-    if embark_ids(&wide).len() < found.max(1) {
+    let wide = lines_from_words(&all);
+    if embark_ids(&texts(&wide)).len() < found.max(1) {
         return rows;
     }
     // the middle one of all words with a "#" is in the name column
@@ -1059,30 +1182,23 @@ fn words_in(px: &[u8], w: usize, h: usize, screen: usize, from: usize, to: usize
     crate::reader::Reader::get().words(&part, to - from, h, screen as f32 / detail)
 }
 
-/// The middle of the screen with its size, and how high the whole screen is
+/// The middle of the screen like crop() says, but from the very top (the title stands there), and the size of the whole screen
 #[cfg(windows)]
-fn board_picture() -> Result<(Vec<u8>, usize, usize, usize), String> {
+fn screen_picture() -> Result<(Vec<u8>, (usize, usize)), String> {
     let (sw, sh) = screen_size();
     let (x0, y0, cw, ch) = crop(sw, sh);
     if cw <= 0 || ch <= 0 {
         return Err("No screen found".into());
     }
-    let px = grab(x0, y0, cw, ch)?;
+    let px = grab(x0, 0, cw, y0 + ch)?;
     if px.chunks_exact(4).step_by(97).all(|p| p[0] < 8 && p[1] < 8 && p[2] < 8) {
         return Err("The screen picture was black. Set THE FINALS to Windowed Fullscreen".into());
     }
-    Ok((px, cw as usize, ch as usize, sh as usize))
+    Ok((px, (sw as usize, sh as usize)))
 }
 
 #[cfg(target_os = "linux")]
-fn board_picture() -> Result<(Vec<u8>, usize, usize, usize), String> {
-    let (px, w, h) = scoreboard_picture()?;
-    // crop() leaves a twentieth away above and below
-    Ok((px, w as usize, h as usize, h as usize * 10 / 9))
-}
-
-#[cfg(target_os = "linux")]
-fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
+fn grab_kwin() -> Result<(Vec<u8>, (usize, usize)), String> {
     // one connection for all pictures
     static BUS: std::sync::OnceLock<zbus::blocking::Connection> = std::sync::OnceLock::new();
     use std::io::Read as _;
@@ -1118,7 +1234,7 @@ fn grab_kwin() -> Result<(Vec<u8>, i32, i32), String> {
     }
     // only the part that is needed
     let (x0, y0, cw, ch) = crop(w as i32, h as i32);
-    Ok((bgra(&raw[y0 as usize * stride + x0 as usize * 4..], cw as usize, ch as usize, stride, format)?, cw, ch))
+    Ok((bgra(&raw[x0 as usize * 4..], cw as usize, (y0 + ch) as usize, stride, format)?, (w, h)))
 }
 
 /// Pixels in one of Qt's 32-bit picture formats as BGRA without padding.
@@ -1141,9 +1257,9 @@ fn bgra(raw: &[u8], w: usize, h: usize, stride: usize, format: u32) -> Result<Ve
     Ok(out)
 }
 
-/// The scoreboard part of the screen as BGRA, with its size.
+/// The same on Linux
 #[cfg(target_os = "linux")]
-fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
+fn screen_picture() -> Result<(Vec<u8>, (usize, usize)), String> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -1155,9 +1271,11 @@ fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
     }
     let (c, screen) = crate::system::x11_conn().ok_or("The scoreboard reader needs X11 or KDE Plasma")?;
     let root = &c.setup().roots[*screen];
-    let (x0, y0, cw, ch) = crop(root.width_in_pixels as i32, root.height_in_pixels as i32);
+    let (sw, sh) = (root.width_in_pixels as i32, root.height_in_pixels as i32);
+    let (x0, y0, cw, ch) = crop(sw, sh);
+    let ch = y0 + ch;
     let img = c
-        .get_image(ImageFormat::Z_PIXMAP, root.root, x0 as i16, y0 as i16, cw as u16, ch as u16, !0)
+        .get_image(ImageFormat::Z_PIXMAP, root.root, x0 as i16, 0, cw as u16, ch as u16, !0)
         .map_err(|e| e.to_string())?
         .reply()
         .map_err(|e| e.to_string())?;
@@ -1165,8 +1283,8 @@ fn scoreboard_picture() -> Result<(Vec<u8>, i32, i32), String> {
         return Err("Unexpected screen format".into());
     }
     let mut data = img.data;
-    mask_own_windows(&mut data, cw, ch, x0, y0);
-    Ok((data, cw, ch))
+    mask_own_windows(&mut data, cw, ch, x0, 0);
+    Ok((data, (sw as usize, sh as usize)))
 }
 
 #[cfg(test)]
@@ -1245,20 +1363,17 @@ mod tests {
         // a real Jingle Blast match, 2026-12-25: shown as PowerShift, because more of its players are on that board
         assert!(too_many_for("PowerShift", 12) && too_many_for("Power Shift", 11) && too_many_for("Team Deathmatch", 12));
         assert!(!too_many_for("PowerShift", 10) && !too_many_for("Blast Off", 12) && !too_many_for("Ranked", 12));
-        let l = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(mode_on_screen(&l(&["Jingle Blast", "OCAMS#0662 13"])), Some("Blast Off"));
-        assert_eq!(mode_on_screen(&l(&["M POWERSHIFT#0662 13", "SCOREBOARD"])), None);
         let ids: Vec<String> = (0..12).map(|i| format!("PLAYER{}#{:04}", (b'A' + i) as char, 1000 + i as u32 * 7)).collect();
         let on = |n: usize| Board { rows: ids.iter().take(n).enumerate().map(|(i, id)| row(i as u32 + 1, id, "", 1)).collect(), ..Default::default() };
         let mut ranked = on(0);
-        ranked.info.season = 12;
-        let b = |slug: &str, name: &str| embark::BoardInfo { slug: slug.into(), name: name.into(), season: 12, ..Default::default() };
-        ranked.live = vec![b("s12ps", "PowerShift"), b("s12bo", "Blast Off")];
-        let st: HashMap<String, (Instant, Arc<Board>)> = HashMap::from([("s12ps".into(), (Instant::now(), Arc::new(on(6)))), ("s12bo".into(), (Instant::now(), Arc::new(on(3))))]);
-        assert_eq!(reading(&ids, &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
-        assert_eq!(reading(&ids[..10], &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
+        ranked.info.season = 98; // no season of the built-in list of modes
+        let b = |slug: &str, name: &str| embark::BoardInfo { slug: slug.into(), name: name.into(), season: 98, ..Default::default() };
+        ranked.live = vec![b("s98ps", "PowerShift"), b("s98bo", "Blast Off")];
+        let st: HashMap<String, (Instant, Arc<Board>)> = HashMap::from([("s98ps".into(), (Instant::now(), Arc::new(on(6)))), ("s98bo".into(), (Instant::now(), Arc::new(on(3))))]);
+        assert_eq!(reading(&ids, None, &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+        assert_eq!(reading(&ids[..10], None, &[], 0, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "PowerShift");
         // this reading missed two, an earlier one of the match had all twelve
-        assert_eq!(reading(&ids[..10], &[ids.clone()], 12, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
+        assert_eq!(reading(&ids[..10], None, &[ids.clone()], 12, &ranked, &st, "", "auto", true, None).panel.unwrap()["chosen"], "Blast Off");
     }
     #[test]
     fn a_club_tag_with_a_misread_bracket() {
@@ -1271,8 +1386,6 @@ mod tests {
         // the score in front takes no digits away from a name that begins with one
         assert!(match_lines(&["L 25,28544CATS#0370 O".to_string()], &[], "44Cats#0370").me_seen);
         assert!(!match_lines(&["M [FLOPPTTVKIANFLOPPAYT#3973 P".to_string()], &[], me).me_seen);
-        assert_eq!(mode_on_screen(&["JNuLLbLA5".to_string()]), Some("Blast Off"));
-        assert_eq!(mode_on_screen(&["SCOREBOARD E A D R".to_string()]), None);
     }
     #[test]
     fn who_left_is_gone_with_the_second_reading() {
@@ -1280,7 +1393,7 @@ mod tests {
         let without: Vec<String> = all.iter().skip(1).cloned().collect();
         let b = Board { rows: all.iter().enumerate().map(|(i, id)| row(i as u32 + 1, id, "", 1)).collect(), ..Default::default() };
         let shown = |now: &[String], earlier: &[Vec<String>], nameless| {
-            reading(now, still_count(earlier, nameless), 12, &b, &HashMap::new(), "", "ranked", false, None).panel.unwrap()["players"].as_array().unwrap().len()
+            reading(now, None, still_count(earlier, nameless), 12, &b, &HashMap::new(), "", "ranked", false, None).panel.unwrap()["players"].as_array().unwrap().len()
         };
         // missing once: maybe only not read, so he stays and it looks again
         assert_eq!(shown(&without, std::slice::from_ref(&all), 0), 12);
@@ -1444,17 +1557,123 @@ mod tests {
     }
 
     #[test]
-    fn the_same_names_are_not_read_again() {
-        let mut a = vec![0u8; 300 * 100];
-        for y in 0..12 {
-            (0..90).for_each(|i| a[y * 8 * 300 + i * 2] = 1);
+    fn only_changed_rows_are_read_again() {
+        // a small map: 200 lines of 100 dots, a name every 10 lines
+        let map = |without: Option<usize>| Letters { rows: 200, names: USUAL, on: (0..200 * 100).map(|i| u8::from((i / 100) % 10 < 4 && i % 3 == 0 && Some(i / 1000) != without)).collect() };
+        let all = map(None);
+        assert_eq!(all.changed(&all, 20.0), Some(vec![]));
+        // the fifth name is gone: only its place (lines 50 to 53, three pixels each)
+        assert_eq!(all.changed(&map(Some(5)), 20.0), Some(vec![(130.0, 179.0)]));
+        // dots that come and go are no change; another size, or nothing there, can't be compared
+        let mut dot = all.clone();
+        dot.on[150] ^= 1;
+        assert_eq!(all.changed(&dot, 20.0), Some(vec![]));
+        assert_eq!(all.changed(&Letters { rows: 199, ..all.clone() }, 20.0), None);
+        let none = Letters { on: vec![0; 20000], ..all.clone() };
+        assert_eq!(none.changed(&none, 20.0), None);
+        assert_eq!(all.changed(&none, 20.0), None);
+        let line = |y: f32, t: &str| Line { y, h: 20.0, text: t.into() };
+        let old = [line(50.0, "A#1111"), line(150.0, "B#2222"), line(250.0, "C#3333")];
+        let new = patch(&old, &[(130.0, 179.0)], |_| vec![line(120.0, "half"), line(151.0, "D#4444")]);
+        assert_eq!(texts(&new), ["A#1111", "D#4444", "C#3333"]);
+    }
+
+    #[test]
+    fn a_tag_stuck_to_the_name() {
+        // real misreadings, 2027-01-01 (made-up players)
+        let rows = vec![row(1, "Totochic#0290", "", 1), row(2, "Daeltam#1169", "", 1), row(3, "Vlad#4014", "", 1), row(4, "Tam#1169", "", 1)];
+        for (line, name) in [("M [gTOTOCHIC#0290 P 10 2 2", "Totochic#0290"), ("H Dg9DAELTAM#1169 P", "Daeltam#1169"), ("H EaavLAD#4014 9 1 9 O", "Vlad#4014")] {
+            let found = match_lines(&[line.to_string()], &rows, "");
+            assert_eq!(found.players.iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), [name], "{line}");
         }
-        let mut ping = a.clone();
-        (0..8).for_each(|i| ping[i * 2] = 0);
-        assert!(same_letters(&a, &a) && same_letters(&a, &ping));
-        let mut left = a.clone();
-        left[..300].fill(0);
-        assert!(!same_letters(&a, &left) && !same_letters(&a, &a[1..]) && !same_letters(&[0; 900], &[0; 900]));
+        // another number, or another name with the same number: nobody
+        assert!(match_lines(&["M XTOTOCHIC#0291".to_string(), "M TOTOCHICX#0290".to_string()], &rows, "").players.is_empty());
+    }
+
+    #[test]
+    fn the_title_decides() {
+        let ids: Vec<String> = (0..10).map(|i| format!("PLAYER{}#{:04}", (b'A' + i) as char, 1000 + i as u32 * 7)).collect();
+        let on = |n: usize| Board { rows: ids.iter().take(n).enumerate().map(|(i, id)| row(i as u32 + 1, id, "", 1)).collect(), ..Default::default() };
+        let mut ranked = on(9);
+        ranked.info = embark::BoardInfo { slug: "s99".into(), name: "Season 99".into(), kind: 1, season: 99 };
+        let b = |slug: &str, name: &str, kind| embark::BoardInfo { slug: slug.into(), name: name.into(), season: 99, kind };
+        ranked.live = vec![b("s99tdm", "Team Deathmatch", 14), b("s99wt", "World Tour", 9)];
+        let st: HashMap<String, (Instant, Arc<Board>)> = HashMap::from([("s99tdm".into(), (Instant::now(), Arc::new(on(1)))), ("s99wt".into(), (Instant::now(), Arc::new(on(4))))]);
+        let chosen = |title| reading(&ids, title, &[], 0, &ranked, &st, "", "auto", true, Some("World Tour")).panel.unwrap();
+        // nine are on Ranked and only one on Team Deathmatch: the title knows better
+        assert_eq!(chosen(Some(Mode::Board("Team Deathmatch")))["title"], "LOBBY: TEAM DEATHMATCH");
+        assert_eq!(chosen(Some(Mode::Cup))["chosen"], "Ranked");
+        assert_eq!(chosen(None)["chosen"], "Ranked");
+    }
+
+    /// Everything on real screens: BENCH=folder cargo test --release bench_all -- --ignored --nocapture (see README.md here)
+    /// Stops with an error when it finds fewer players or modes than best.txt in that folder says.
+    #[test]
+    #[ignore]
+    fn bench_all() {
+        let dir = std::path::PathBuf::from(std::env::var("BENCH").unwrap());
+        let json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
+        let (mut hit, mut all, mut wrong, mut modes, mut again) = (0, 0, 0, 0, 0);
+        let (mut t_all, mut t_title, mut t_part, mut t_look) = (0.0, 0.0, 0.0, 0.0);
+        let shots: Vec<(Seen, Vec<String>, String)> = json.as_array().unwrap().iter().map(|s| {
+            let raw = std::fs::read(dir.join(s["file"].as_str().unwrap())).unwrap();
+            let head: Vec<&[u8]> = raw.splitn(4, |b| *b == b'\n').collect();
+            let size: Vec<usize> = String::from_utf8_lossy(head[1]).split(' ').map(|x| x.parse().unwrap()).collect();
+            let (x0, y0, cw, ch) = crop(size[0] as i32, size[1] as i32);
+            let px = head[3].chunks_exact(size[0] * 3).take((y0 + ch) as usize).flat_map(|l| l[x0 as usize * 3..][..cw as usize * 3].chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255])).collect();
+            (Seen::cut(px, (size[0], size[1])), s["players"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect(), s["mode"].as_str().unwrap().to_string())
+        }).collect();
+        // everybody from every screen is on the board: a name must be found on its own screen and nowhere else
+        let mut names: Vec<String> = shots.iter().flat_map(|s| s.1.clone()).collect();
+        names.sort();
+        names.dedup();
+        let board: Vec<Row> = names.iter().enumerate().map(|(i, n)| row(i as u32 + 1, n, "", 1)).collect();
+        let who = |lines: &[Line]| -> Vec<String> { match_lines(&texts(lines), &board, "").players.iter().map(|p| p["name"].as_str().unwrap().to_string()).collect() };
+        for (k, (s, players, want)) in shots.iter().enumerate() {
+            let t = Instant::now();
+            let title = s.title();
+            t_title += t.elapsed().as_secs_f64();
+            let ok = crate::title::mode(&title) == Some(Mode::Board(match want.as_str() { "Ranked" => "Ranked", "Blast Off" => "Blast Off", _ => "Team Deathmatch" }));
+            modes += usize::from(ok);
+            let t = Instant::now();
+            let mut lines = s.lines();
+            for at in nameless_rows(&lines).into_iter().take(4) {
+                lines.extend(s.part(at, 1.35));
+            }
+            t_all += t.elapsed().as_secs_f64();
+            let got = who(&lines);
+            hit += players.iter().filter(|p| got.contains(p)).count();
+            wrong += got.iter().filter(|p| !players.contains(p)).count();
+            all += players.len();
+            println!("{k}: {} of {}, mode {}", got.len(), players.len(), if ok { "right" } else { &title });
+            for p in players.iter().filter(|p| !got.contains(p)) { println!("   missed {p}") }
+            // somebody leaves: a row in the middle goes dark; only that part is read again
+            let with: Vec<&Line> = lines.iter().filter(|l| !embark_ids(std::slice::from_ref(&l.text)).is_empty()).collect();
+            let Some(gone) = with.get(with.len() / 2) else { continue };
+            let mut px = s.px.clone();
+            for y in (gone.y - 0.7 * gone.h) as usize..(gone.y + 0.7 * gone.h) as usize {
+                px[y * s.w * 4..(y + 1) * s.w * 4].fill(40);
+            }
+            let less = Seen { px, top: s.top.clone(), ..*s };
+            let t = Instant::now();
+            let (a, b) = (s.letters(), less.letters());
+            t_look += t.elapsed().as_secs_f64() / 2.0;
+            let Some(parts) = a.changed(&b, s.screen.1 as f32 * 0.016) else { println!("   not comparable"); continue };
+            let t = Instant::now();
+            let now = patch(&lines, &parts, |p| less.part(p, 1.0));
+            t_part += t.elapsed().as_secs_f64();
+            let left = who(&now);
+            let should: Vec<String> = got.iter().filter(|p| !who(std::slice::from_ref(*gone)).contains(p)).cloned().collect();
+            again += usize::from(left == should);
+            if left != should { println!("   after one left: {left:?} instead of {should:?}") }
+        }
+        let n = shots.len();
+        let ms = |t: f64| (t / n as f64 * 1000.0).round();
+        println!("players {hit} of {all}, wrong {wrong}, modes {modes} of {n}, one left {again} of {n}\nall {} ms, title {} ms, a changed row {} ms, a look without a change {} ms", ms(t_all), ms(t_title), ms(t_part), ms(t_look));
+        if let Ok(best) = std::fs::read_to_string(dir.join("best.txt")) {
+            let b: Vec<usize> = best.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            assert!(hit >= b[0] && wrong <= b[1] && modes >= b[2] && again >= b[3], "worse than the best version so far: {best}");
+        }
     }
 
     #[test]

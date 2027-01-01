@@ -192,7 +192,7 @@ fn conv_part(x: &Map, c: &Conv, stride: usize, gap: usize, out: &mut [f32], oh: 
 
 /// How many threads read the letters. Few on purpose: the game needs the processor more, and nobody notices 50 ms on the panel
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2))
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4))
 }
 
 /// The picture with an empty border around it
@@ -329,13 +329,14 @@ fn cut(x: &Map, (x0, y0, x1, y1): (f32, f32, f32, f32), w: usize, h: usize) -> M
 
 /// The box around a line can be a little off: when the letters are not clear, it is tried a bit higher and lower
 const TRIES: [(f32, f32); 3] = [(0.08, 0.08), (-0.05, -0.05), (0.0, 0.3)];
-const SURE: f32 = 0.9;
+/// Sure enough to stop trying. On 15 real scoreboards every player is still found at 0.7 and the first is lost at 0.6
+const SURE: f32 = 0.8;
 
 impl Reader {
     /// The one for the whole program; its networks are part of the program file.
     pub fn get() -> &'static Reader {
         static R: std::sync::OnceLock<Reader> = std::sync::OnceLock::new();
-        R.get_or_init(|| Reader::load(include_bytes!("../assets/reader.bin")).expect("reader.bin belongs to this version"))
+        R.get_or_init(|| Reader::load(include_bytes!("../../assets/reader.bin")).expect("reader.bin belongs to this version"))
     }
 
     fn load(b: &[u8]) -> Option<Reader> {
@@ -501,6 +502,10 @@ impl Reader {
                             let Some(&(x0, x1, y0, y1)) = list.get(i) else { return mine };
                             let (x0, x1, y0, y1) = (x0 * kx, x1 * kx, y0 * ky, y1 * ky);
                             let cap = y1 - y0;
+                            // one letter or digit on its own says nothing about a name
+                            if x1 - x0 < cap * 1.2 {
+                                continue;
+                            }
                             let mut best = (String::new(), -1.0);
                             for (up, down) in TRIES {
                                 let (y0, y1) = (y0 - cap * up, y1 + cap * down);
@@ -569,7 +574,7 @@ mod tests {
 
     #[test]
     fn reads_a_scoreboard() {
-        let (px, w, h) = picture(include_bytes!("../tools/reader/board.pgm"));
+        let (px, w, h) = picture(include_bytes!("../../tools/reader/board.pgm"));
         let rows = rows_from_words(&Reader::get().words(&px, w, h, 1440.0));
         let ids = embark_ids(&rows);
         for id in ["moh4mm3d#3133", "Hyperion#6397", "1998FPS#4216"] {
@@ -581,7 +586,7 @@ mod tests {
     /// With a contract the whole scoreboard stands somewhere else: here the middle of the screen goes right through the names
     #[test]
     fn reads_a_scoreboard_that_moved() {
-        let (part, pw, ph) = picture(include_bytes!("../tools/reader/board.pgm"));
+        let (part, pw, ph) = picture(include_bytes!("../../tools/reader/board.pgm"));
         let (w, h) = (2432, 700);
         for x in [300, 1080, 1700, 1080] {
             let mut px = vec![40u8; w * h * 4];
@@ -617,7 +622,7 @@ mod tests {
     #[test]
     #[ignore]
     fn how_long() {
-        let (part, pw, _) = picture(include_bytes!("../tools/reader/board.pgm"));
+        let (part, pw, _) = picture(include_bytes!("../../tools/reader/board.pgm"));
         let (w, h) = (1024, 1296);
         let mut px = vec![40u8; w * h * 4];
         for (y, line) in part.chunks_exact(pw * 4).enumerate() {

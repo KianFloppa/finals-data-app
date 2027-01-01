@@ -19,8 +19,14 @@ mod log;
 mod net;
 mod overlay;
 mod ping;
+#[path = "scanner/modes.rs"]
+mod modes;
+#[path = "scanner/reader.rs"]
 mod reader;
+#[path = "scanner/scan.rs"]
 mod scan;
+#[path = "scanner/title.rs"]
+mod title;
 mod settings;
 mod signals;
 mod stream;

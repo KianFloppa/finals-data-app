@@ -392,6 +392,7 @@ impl Watcher {
     /// Reads the current ranked board, learns which boards are live, then reads each of this season's
     /// boards once to find the player on them.
     fn discover(&mut self) {
+        crate::modes::refresh();
         self.discovered = Some(Instant::now());
         self.looking = true;
         self.status();
@@ -516,7 +517,7 @@ impl Watcher {
             // the stream overlay shows every own change (and others' moves if the player wants those)
             let ss = Settings { notify_gain: true, notify_drop: true, ..self.s.clone() };
             if let Some(mut ev) = change_toast(
-                &ss, &t.info.label(), &t.unit, t.info.ranked(),
+                &ss, &crate::modes::shown(&t.info), &t.unit, t.info.ranked(),
                 old.as_ref().map(|x| (x.rank, x.score, x.league)), new.as_ref().map(|x| (x.rank, x.score, x.league)),
             ) {
                 self.change_id += 1;
@@ -543,7 +544,7 @@ impl Watcher {
             if !self.s.paused && self.s.overlay && !muted {
                 let o = old.map(|x| (x.rank, x.score, x.league));
                 let n = new.map(|x| (x.rank, x.score, x.league));
-                if let Some(mut toast) = change_toast(&self.s, &label, &unit, ranked, o, n) {
+                if let Some(mut toast) = change_toast(&self.s, &crate::modes::shown(&t.info), &unit, ranked, o, n) {
                     if let (Some(l), Some(lines)) = (sess_line, toast["lines"].as_array_mut())
                         && lines.len() < 3 {
                             lines.push(json!(l));
@@ -616,7 +617,10 @@ impl Watcher {
     }
 
     fn rank_toast(&mut self, why: &str) {
-        let list = self.tracked();
+        // only modes that can be played today; if that leaves nothing, every board
+        let all = self.tracked();
+        let now: Vec<&Tracked> = all.iter().copied().filter(|t| crate::modes::playable(&t.info.slug)).collect();
+        let list = if now.is_empty() { all } else { now };
         if list.is_empty() {
             let msg = if self.s.player.is_empty() {
                 "Set your Embark name in the app first".to_string()
@@ -635,9 +639,9 @@ impl Watcher {
         }];
         for t in list.iter().skip(1).take(3) {
             let x = t.now.as_ref().unwrap();
-            lines.push(format!("{} #{}", t.info.label(), num(x.rank as i64)));
+            lines.push(format!("{} #{}", crate::modes::shown(&t.info), num(x.rank as i64)));
         }
-        let kicker = if why == "hello" { format!("{} RIGHT NOW", main.info.label().to_uppercase()) } else { main.info.label().to_uppercase() };
+        let kicker = if why == "hello" { format!("{} RIGHT NOW", crate::modes::shown(&main.info).to_uppercase()) } else { crate::modes::shown(&main.info).to_uppercase() };
         (self.out)(Out::Toast(json!({"cls":"info","kicker":kicker,"big":format!("#{}", num(n.rank as i64)),"side":main.name,
             "lines":lines,"league": if main.info.ranked() { league_slug(n.league) } else { String::new() },"sound":""})));
     }
@@ -650,14 +654,14 @@ impl Watcher {
             match (start, &t.now) {
                 (Some(a), Some(b)) if a.score != b.score || a.rank != b.rank => lines.push(format!(
                     "{}: {} {}, #{} to #{}",
-                    t.info.label(),
+                    crate::modes::shown(&t.info),
                     signed(b.score - a.score),
                     t.unit,
                     num(a.rank as i64),
                     num(b.rank as i64)
                 )),
-                (None, Some(b)) => lines.push(format!("{}: new in the top 10,000 at #{}", t.info.label(), num(b.rank as i64))),
-                (Some(_), None) => lines.push(format!("{}: out of the top 10,000", t.info.label())),
+                (None, Some(b)) => lines.push(format!("{}: new in the top 10,000 at #{}", crate::modes::shown(&t.info), num(b.rank as i64))),
+                (Some(_), None) => lines.push(format!("{}: out of the top 10,000", crate::modes::shown(&t.info))),
                 _ => {}
             }
         }
